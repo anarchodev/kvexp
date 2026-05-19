@@ -723,17 +723,19 @@ fn drainParallel(
 }
 
 fn occContentionSweep(allocator: std.mem.Allocator) !void {
-    const N: usize = 128;
-    const WORK_NS: u64 = 20_000; // 20µs CPU/handler
-    const ks = [_]usize{ 1, 8, 32, 128 };
+    // 10ms/item handler. N kept small: all-conflict re-exec is N²/2K
+    // executions × 10ms — minutes at N=128 (that blow-up IS the lesson).
+    const N: usize = 16;
+    const WORK_NS: u64 = 10_000_000; // 10ms CPU/handler
+    const ks = [_]usize{ 1, 4, 8, 16 };
     const ts = [_]usize{ 1, 2, 4, 8 };
     const cpus = std.Thread.getCpuCount() catch 0;
 
     std.debug.print(
-        "\nOCC contention × threads sweep  (N={d}, work={d}µs CPU-spin, {d} cpus)\n" ++
+        "\nOCC contention × threads sweep  (N={d}, work={d}ms CPU-spin, {d} cpus)\n" ++
             "  K = distinct keys (K=1 all-conflict → serial fallback; K=N no conflict)\n" ++
             "==============================================================\n",
-        .{ N, WORK_NS / 1000, cpus },
+        .{ N, WORK_NS / 1_000_000, cpus },
     );
     for (ks) |k| {
         std.debug.print("  K={d:<3}  (rounds≈⌈N/K⌉)\n", .{k});
@@ -746,7 +748,7 @@ fn occContentionSweep(allocator: std.mem.Allocator) !void {
             const sx = if (r.wall_ns == 0) 0 else @as(f64, @floatFromInt(base_ns)) /
                 @as(f64, @floatFromInt(r.wall_ns));
             std.debug.print(
-                "    {d}t  {d:>8.2}ms  {d:>10.0} commit/s  rounds={d:>3}  execs={d:>6}  {d:>5.2}× speedup\n",
+                "    {d}t  {d:>8.2}ms  {d:>9.1} req/s  rounds={d:>3}  execs={d:>5}  {d:>5.2}× speedup\n",
                 .{ t, ms, cps, r.rounds, r.execs, sx },
             );
         }
@@ -764,30 +766,40 @@ fn occContentionSweep(allocator: std.mem.Allocator) !void {
 // 0.9 value is workload-tuned (work size, threads); the faithful part
 // is the deterministic per-round mechanism, not the constant.
 fn occFallbackCompare(allocator: std.mem.Allocator) !void {
-    const N: usize = 128;
-    const WORK_NS: u64 = 20_000;
+    // 10ms/item handler. N=32: enough to show the N²/2K work blow-up
+    // without the all-conflict re-exec taking minutes.
+    const N: usize = 32;
+    const WORK_NS: u64 = 10_000_000; // 10ms CPU/handler
     const T: usize = 8;
     const ARIA_THRESHOLD: f64 = 0.9;
-    const ks = [_]usize{ 1, 4, 16, 64, 128 };
+    const ks = [_]usize{ 1, 4, 8, 16, 32 };
+
+    const rps = struct {
+        fn f(n: usize, wall_ns: u64) f64 {
+            return if (wall_ns == 0) 0 else @as(f64, @floatFromInt(n)) * 1e9 /
+                @as(f64, @floatFromInt(wall_ns));
+        }
+    }.f;
+
     std.debug.print(
-        "\nre-exec vs always-fallback vs Aria-gated  (N={d}, {d}t, work={d}µs, gate={d:.2})\n" ++
-            "  all serializable; Aria gate should auto-pick the better per K\n" ++
+        "\nreq/s: re-exec vs always-fallback vs Aria-gated  (N={d}, {d}t, work={d}ms, gate={d:.2})\n" ++
+            "  all serializable; Aria gate should auto-pick the better req/s per K\n" ++
             "==============================================================\n",
-        .{ N, T, WORK_NS / 1000, ARIA_THRESHOLD },
+        .{ N, T, WORK_NS / 1_000_000, ARIA_THRESHOLD },
     );
     for (ks) |k| {
         const re = try drainParallel(allocator, N, k, T, WORK_NS, 1.0);
         const al = try drainParallel(allocator, N, k, T, WORK_NS, 0.0);
         const ar = try drainParallel(allocator, N, k, T, WORK_NS, ARIA_THRESHOLD);
-        const rems = @as(f64, @floatFromInt(re.wall_ns)) / 1e6;
-        const alms = @as(f64, @floatFromInt(al.wall_ns)) / 1e6;
-        const arms = @as(f64, @floatFromInt(ar.wall_ns)) / 1e6;
-        const best = @min(rems, alms);
-        const tag = if (arms <= best * 1.05) "✓ picks best" else "✗ off best";
+        const re_rps = rps(N, re.wall_ns);
+        const al_rps = rps(N, al.wall_ns);
+        const ar_rps = rps(N, ar.wall_ns);
+        const best = @max(re_rps, al_rps);
+        const tag = if (ar_rps >= best * 0.95) "✓ picks best" else "✗ off best";
         std.debug.print(
-            "  K={d:<3}  reexec {d:>7.2}ms/{d:>5}ex   always {d:>6.2}ms/{d:>4}ex   " ++
-                "aria {d:>6.2}ms/{d:>4}ex r={d:>2}  {s}\n",
-            .{ k, rems, re.execs, alms, al.execs, arms, ar.execs, ar.rounds, tag },
+            "  K={d:<3}  reexec {d:>8.1} req/s   always {d:>8.1} req/s   " ++
+                "aria {d:>8.1} req/s (r={d:>2})  {s}\n",
+            .{ k, re_rps, al_rps, ar_rps, ar.rounds, tag },
         );
     }
 }
