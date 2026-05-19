@@ -176,6 +176,102 @@ Exactly-once decomposition:
 - result observation: exactly-once (ingest dedupes on the deterministic
   outbox id)
 
+## Deterministic side-artifacts: seeking, cadence, compaction
+
+Everything reconstructable from the intent log is a **memoized pure function of
+a log prefix**: leaderless, regenerable, byte-identical on every replica, never
+shipped through raft (consensus is for inputs; these are functions of inputs
+already agreed). They add **no information** — they bound **reconstruction
+latency**. This is a (lossless) video codec, exactly:
+
+| codec | here |
+|---|---|
+| I-frame / keyframe | **state checkpoint** (delta-layer fold) — self-contained, replay starts cold here |
+| P-frame | **intent log entry** — forward-predicted delta, meaningless without a preceding keyframe |
+| GOP size | checkpoint cadence — bounds worst-case forward-replay to reach any point |
+| cached region-of-interest extract | **per-request read-set tape** — random-access when present, else reconstructed by seeking to nearest keyframe + decoding forward capturing T's reads |
+| sync-sample / seek index (`stss`) | **materialization manifest** — round-range → {checkpoint, tape segment, hash} |
+
+Caveat: lossless and causally (not merely predictively) dependent — the analogy
+is about seek-cost *structure*, not fidelity; every seek lands bit-identical.
+
+**Three artifacts, one mechanism:** delta-fold → recovery checkpoint (state);
+per-request read set → hermetic replay tape (debug/sim); read-set hash →
+divergence tripwire (audit; replicas cross-check hashes, detect divergence
+without shipping state).
+
+### Cadence, manifest, compaction coupling
+
+Persistence cadence is decoupled from rounds (buffer many rounds, flush segments
+on size/time/backpressure). Adaptive checkpointing is the scene-cut analog:
+checkpoint when accumulated delta exceeds a threshold, not on a fixed interval —
+idle tenants get sparse keyframes, a burst tenant gets one right after the
+burst.
+
+Each artifact is a **log-archival consumer with a durable frontier**. Raft
+intent-log compaction = discarding P-frames, and you can only discard up to a
+retained keyframe:
+
+```
+C_safe = min(
+  durable_state_checkpoint_round,   // MANDATORY — raft correctness/recovery
+  durable_tape_frontier,            // POLICY — only if unbounded historical replay promised
+  durable_tripwire_frontier         // POLICY — only if audit must cover that prefix
+)
+```
+
+The state-checkpoint gate is **correctness** (raft cannot recover without it).
+Tape/tripwire gates are **feature/policy** — losing them loses replay/audit
+coverage, system stays correct. Coupling a non-correctness consumer to the
+correctness-critical frontier is the trap: a stuck tape archiver stalls
+compaction and turns a debug-archival failure into an unbounded-log-growth
+incident. Choose explicitly: **slot semantics** (durability strictly gates
+compaction; replay guaranteed; stuck archiver can fill disk) vs **retention
+semantics** (compaction overrides past a max log size/age; cluster always safe;
+"replay any request *ever*" becomes "within the retention window"). Equivalent
+correctness fallback: retain *either* the tape *or* (intents + a checkpoint old
+enough to forward-replay to it) — tape-gates-compaction is just the cheapest
+sufficient policy, not the only one.
+
+### The simulator (faithful + counterfactual replay)
+
+Client-side substrate: run the pure handler against an input environment. One
+operation, three provenances — **recorded** (canonical tape), **fabricated**
+(counterfactual), **generated** (fuzz/property test). Purity is what makes all
+three exact rather than best-effort; replay-closed ⇒ tape-sufficient (effect
+results are already folded into the read set as ordinary recorded reads, so
+effectful sagas replay without re-calling the world).
+
+Tape completeness: `request + envelope + read set`, recording observed
+*value-or-absence* (negative reads are load-bearing); scans must capture the
+range incl. gaps (the tape-fattening case). Mock completeness mirrors it: must
+mock the envelope (clock/seed) too; absent-vs-present-null distinguished;
+unspecified-key policy is itself a counterfactual choice — surface it, never
+silently default. Synthetic tapes carry **provenance** ("hypothetical" vs
+"derived from prefix P") or they poison the tripwire stream.
+
+Both tiers honor the serializable abstraction; abort/retry is hidden plumbing in
+both and never surfaced to the developer (the OCC machinery exists precisely to
+let code be reasoned about as if serialized). The *only* residual boundary is
+**who selects the read values**:
+
+- **Tier 1 — client mock:** the serialized view *you specify*. Exact, offline,
+  leaderless; also the test/fuzz harness. Answers "what does this request do
+  under these inputs."
+- **Tier 2 — sandbox forward-replay:** the serialized view the *system derives*
+  — fork the delta-stack at R, inject the change as a synthetic layer, replay
+  the intent suffix; recomputes ripple *and* the serialization the perturbed
+  conflict graph yields. Still one exact deterministic answer.
+
+The closed bag is the unifying cut. A **closed GOP** has no inter-GOP
+prediction → independently decodable, the canonical seek point. The closed bag
+(derived for starvation-freedom: smallest tid always commits → bag shrinks →
+bounded internal rounds) *is* a closed GOP: intra-bag the canonical tape can't
+finalize until the round resolves (WAR ranges over higher tids — the B-frame
+analog), across bag boundaries no prediction at all. The same property delivers
+bounded-retry liveness **and** seekability; the bag boundary is the natural
+keyframe / checkpoint / compaction frontier.
+
 ## The real decision: active vs passive replication
 
 Given speculation runs regardless (above), the *only* decision that matters is
@@ -245,6 +341,12 @@ downstream of that one choice.
   load-bearing. Compaction cadence vs read-amp vs memory is the new knob triad.
   Interacts with the parked batch-read-view (a parked view over a deepening
   stack still pays the per-layer walk).
+- **Side-artifact ↔ compaction coupling.** If unbounded historical replay is
+  promised, the tape archiver becomes a log-archival consumer that gates raft
+  intent-log compaction (`C_safe` above). A stuck/slow archiver then turns a
+  non-correctness debug feature into an unbounded-log-growth incident. The
+  slot-vs-retention choice must be explicit and is an operational hazard, not a
+  detail.
 - **Feedback-loop stability.** The aging/ordering scheduler is a deterministic
   feedback controller. Determinism guarantees agreement, not fairness; the loop
   can deterministically (consistently, on every replica) starve a class or
@@ -263,3 +365,9 @@ downstream of that one choice.
    the hot-low-conflict-high-concurrency tenant becomes a real goal.
 4. **Feedback scheduler** last; it is an optimization, the protocol is correct
    without it.
+
+Side-artifacts (checkpoint / tape / tripwire + manifest) come *with* step 1 —
+the intent-log + serial variant already makes them regenerable pure functions,
+and the simulator/tape is the standout product feature, so it is not deferred.
+The compaction coupling and slot-vs-retention choice must be decided in step 1,
+not bolted on later.
