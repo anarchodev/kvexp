@@ -336,6 +336,169 @@ fn benchIntentDetCheck(allocator: std.mem.Allocator) !Sample {
     };
 }
 
+// ─── OCC drain demo (where the platform author inserts OCC) ─────────
+//
+// Shows the resolve seam: the flat execute→seal loop becomes a
+// round-drain with one pure caller-side function (`resolve`) between
+// execute and seal. Demonstrates the doc's central soundness claim:
+// applying buffers in an order ("reorder-only") is WRONG under
+// conflict; you must abort + re-execute the aborted subset against the
+// advanced snapshot. `committed` stands in for the blessed layer stack
+// / main_overlay (which SPIKE 2 showed already exists).
+
+const Committed = std.StringHashMapUnmanaged(u64);
+
+/// One intent: RMW the counter named `key` (read v, write v+1). tid =
+/// position in the bag = deterministic id/order.
+const OccIntent = struct { tid: usize, key: []const u8 };
+
+/// Handler output: read-set + write-set (here both = {key}) and the
+/// buffered new value. Computed against the *frozen* round snapshot.
+const OccOut = struct { key: []const u8, new_val: u64 };
+
+fn occExecute(committed: *const Committed, it: OccIntent) OccOut {
+    const cur = committed.get(it.key) orelse 0; // read frozen snapshot
+    return .{ .key = it.key, .new_val = cur + 1 }; // write buffered, not applied
+}
+
+/// The Aria-family rule, simplified for single-key RMW: walk the bag in
+/// tid order; an intent aborts if any *already-chosen survivor* (lower
+/// tid) wrote a key it read or wrote (WAW/RAW). Smallest tid touching a
+/// key always wins → every round commits ≥1 → bag strictly shrinks.
+/// Pure function of (tids, read/write sets) — identical on every node.
+fn resolve(
+    bag: []const OccIntent,
+    survivors: *std.ArrayListUnmanaged(usize),
+    aborted: *std.ArrayListUnmanaged(OccIntent),
+    alloc: std.mem.Allocator,
+) void {
+    survivors.clearRetainingCapacity();
+    aborted.clearRetainingCapacity();
+    var claimed: std.StringHashMapUnmanaged(void) = .empty;
+    defer claimed.deinit(alloc);
+    for (bag, 0..) |it, i| {
+        if (claimed.contains(it.key)) {
+            aborted.append(alloc, it) catch @panic("OOM");
+        } else {
+            claimed.put(alloc, it.key, {}) catch @panic("OOM");
+            survivors.append(alloc, i) catch @panic("OOM");
+        }
+    }
+}
+
+/// The WRONG resolver the doc warns about: keep every intent, apply all
+/// buffers in tid order, no abort/re-exec. Used only to show it loses
+/// updates under conflict.
+fn applyReorderOnly(committed: *Committed, bag: []const OccIntent, alloc: std.mem.Allocator) void {
+    // Execute ALL against the frozen snapshot (a const view), buffering
+    // outputs, THEN apply in order. This is the actual reorder-only
+    // model: no intent sees another's write, so every RMW reads the
+    // same base and the last apply wins → lost updates.
+    const frozen = committed.*;
+    var outs = alloc.alloc(OccOut, bag.len) catch @panic("OOM");
+    defer alloc.free(outs);
+    for (bag, 0..) |it, i| outs[i] = occExecute(&frozen, it);
+    for (outs) |o| committed.put(alloc, o.key, o.new_val) catch @panic("OOM");
+}
+
+fn occDrainDemo(allocator: std.mem.Allocator) !void {
+    std.debug.print(
+        "\nOCC drain demo (where the platform author inserts `resolve`)\n" ++
+            "==============================================================\n",
+        .{},
+    );
+
+    // Case A — all-conflict: N intents RMW the SAME counter.
+    const N: usize = 8;
+    var bag0: std.ArrayListUnmanaged(OccIntent) = .empty;
+    defer bag0.deinit(allocator);
+    for (0..N) |i| try bag0.append(allocator, .{ .tid = i, .key = "ctr" });
+
+    // Reorder-only (WRONG): every intent reads the frozen 0, writes 1.
+    {
+        var c: Committed = .empty;
+        defer c.deinit(allocator);
+        applyReorderOnly(&c, bag0.items, allocator);
+        const got = c.get("ctr").?;
+        std.debug.print("  reorder-only (apply all in order):  ctr = {d}  (want {d}) -> {s}\n", .{
+            got, N, if (got == N) "ok" else "WRONG (lost updates)",
+        });
+        if (got == N) @panic("reorder-only unexpectedly correct — demo invalid");
+    }
+
+    // Round-drain with resolve + re-execution (CORRECT).
+    {
+        var c: Committed = .empty;
+        defer c.deinit(allocator);
+        var bag: std.ArrayListUnmanaged(OccIntent) = .empty;
+        defer bag.deinit(allocator);
+        try bag.appendSlice(allocator, bag0.items);
+
+        var survivors: std.ArrayListUnmanaged(usize) = .empty;
+        defer survivors.deinit(allocator);
+        var aborted: std.ArrayListUnmanaged(OccIntent) = .empty;
+        defer aborted.deinit(allocator);
+
+        var rounds: usize = 0;
+        var executions: usize = 0;
+        while (bag.items.len > 0) {
+            rounds += 1;
+            // execute every intent against the frozen round snapshot
+            var outs = try allocator.alloc(OccOut, bag.items.len);
+            defer allocator.free(outs);
+            for (bag.items, 0..) |it, i| {
+                outs[i] = occExecute(&c, it);
+                executions += 1;
+            }
+            // ── OCC inserted HERE: pure caller-side resolution ──
+            resolve(bag.items, &survivors, &aborted, allocator);
+            if (survivors.items.len == 0) @panic("no progress — closed-bag invariant violated");
+            std.debug.print("  round {d}: {d} exec, {d} commit, {d} abort\n", .{
+                rounds, bag.items.len, survivors.items.len, aborted.items.len,
+            });
+            // seal survivors in tid order (= bless)
+            for (survivors.items) |idx| {
+                const o = outs[idx];
+                c.put(allocator, o.key, o.new_val) catch @panic("OOM");
+            }
+            // aborted re-execute next round against the advanced snapshot
+            bag.clearRetainingCapacity();
+            try bag.appendSlice(allocator, aborted.items);
+        }
+        const got = c.get("ctr").?;
+        std.debug.print(
+            "  => ctr = {d} (want {d}), rounds = {d} (closed-bag bound: <= N = {d}), execs = {d}\n",
+            .{ got, N, rounds, N, executions },
+        );
+        if (got != N) @panic("OCC drain not serializable");
+        if (rounds != N) @panic("all-conflict bag must take exactly N rounds (serial fallback)");
+    }
+
+    // Case B — no conflict: N intents RMW DISTINCT counters → 1 round.
+    {
+        var c: Committed = .empty;
+        defer c.deinit(allocator);
+        var keys: [N][8]u8 = undefined;
+        var bag: std.ArrayListUnmanaged(OccIntent) = .empty;
+        defer bag.deinit(allocator);
+        for (0..N) |i| {
+            const k = std.fmt.bufPrint(&keys[i], "ctr{d}", .{i}) catch unreachable;
+            try bag.append(allocator, .{ .tid = i, .key = k });
+        }
+        var survivors: std.ArrayListUnmanaged(usize) = .empty;
+        defer survivors.deinit(allocator);
+        var aborted: std.ArrayListUnmanaged(OccIntent) = .empty;
+        defer aborted.deinit(allocator);
+        resolve(bag.items, &survivors, &aborted, allocator);
+        std.debug.print("  no-conflict bag: 1 round, {d}/{d} commit, {d} abort\n", .{
+            survivors.items.len, N, aborted.items.len,
+        });
+        if (survivors.items.len != N or aborted.items.len != 0)
+            @panic("disjoint-key bag must commit in one round");
+    }
+    std.debug.print("  PASS — resolve is one pure fn between execute and seal\n", .{});
+}
+
 fn benchGetOverlay(allocator: std.mem.Allocator) !Sample {
     const m = try freshManifest(allocator);
     defer destroyManifest(allocator, m);
@@ -758,6 +921,8 @@ pub fn main() !void {
         printSample(s.*);
         s.deinit(allocator);
     }
+
+    try occDrainDemo(allocator);
 
     std.debug.print(
         "\ncontended single-tenant reads (rove kvdirect shape, 200 gets/req)\n" ++
