@@ -601,18 +601,26 @@ fn poolWorker(p: *Pool, idx: usize) void {
 
 const DrainResult = struct { wall_ns: u64, rounds: usize, execs: usize };
 
-const DrainMode = enum {
-    reexec, // pure closed-bag re-execution (abort → retry next round)
-    fallback, // Aria deterministic-lock fallback for the conflicting subset
-};
-
+// Aria-style fallback trigger: evaluated **every round** on that
+// round's abort fraction (a deterministic function of the reservation
+// outcome → identical on every replica). Trip the deterministic-lock
+// fallback for the remaining conflicting subset iff
+// `aborted / round_size >= fb_threshold`; otherwise run another
+// optimistic round. The two extremes recover the earlier modes:
+//   fb_threshold = 1.0  → never trips (pure re-exec; the smallest tid
+//                          always commits so the fraction is always <1)
+//   fb_threshold = 0.0  → trips on any abort (always-fallback)
+// In between is Aria's adaptivity: optimistic while productive, fall
+// back only when a round is too conflict-heavy. The *mechanism* (a
+// deterministic per-round abort-rate gate) is faithful; the *value* is
+// empirical/workload-tuned, exactly as the Aria paper states.
 fn drainParallel(
     allocator: std.mem.Allocator,
     n: usize,
     k: usize,
     threads: usize,
     work_ns: u64,
-    mode: DrainMode,
+    fb_threshold: f64,
 ) !DrainResult {
     var c: Committed = .empty;
     defer c.deinit(allocator);
@@ -649,6 +657,7 @@ fn drainParallel(
     const start = timer.read();
     while (bag.items.len > 0) {
         rounds += 1;
+        const round_size = bag.items.len;
         execs += bag.items.len;
         const outs = try allocator.alloc(OccOut, bag.items.len);
         defer allocator.free(outs);
@@ -673,15 +682,16 @@ fn drainParallel(
                 try nextbag.append(allocator, it);
         }
         bag.clearRetainingCapacity();
-        if (mode == .fallback and nextbag.items.len > 0) {
-            // Aria deterministic-lock fallback. Trigger simplified to
-            // "first round with aborts" (real Aria uses an abort-rate
-            // threshold; the decision is deterministic either way since
-            // the round's abort count is). The conflicting subset is
-            // serialized in **tid order** (deterministic — NOT 2PL's
-            // wall-clock lock order) and executed ONCE each, reading
-            // predecessors' writes (not the frozen snapshot), so every
-            // one commits: ~|subset| execs instead of an abort storm.
+        const abort_frac = @as(f64, @floatFromInt(nextbag.items.len)) /
+            @as(f64, @floatFromInt(round_size));
+        if (nextbag.items.len > 0 and abort_frac >= fb_threshold) {
+            // Aria deterministic-lock fallback, gated by this round's
+            // abort fraction (deterministic → replica-identical). The
+            // conflicting subset is serialized in **tid order**
+            // (deterministic — NOT 2PL's wall-clock lock order) and
+            // executed ONCE each, reading predecessors' writes (not the
+            // frozen snapshot), so every one commits: ~|subset| execs
+            // instead of an abort storm.
             std.mem.sort(OccIntent, nextbag.items, {}, struct {
                 fn lt(_: void, a: OccIntent, b: OccIntent) bool {
                     return a.tid < b.tid;
@@ -729,7 +739,7 @@ fn occContentionSweep(allocator: std.mem.Allocator) !void {
         std.debug.print("  K={d:<3}  (rounds≈⌈N/K⌉)\n", .{k});
         var base_ns: u64 = 0;
         for (ts) |t| {
-            const r = try drainParallel(allocator, N, k, t, WORK_NS, .reexec);
+            const r = try drainParallel(allocator, N, k, t, WORK_NS, 1.0); // pure re-exec
             if (t == 1) base_ns = r.wall_ns;
             const ms = @as(f64, @floatFromInt(r.wall_ns)) / 1e6;
             const cps = @as(f64, @floatFromInt(N)) * 1e9 / @as(f64, @floatFromInt(r.wall_ns));
@@ -743,36 +753,41 @@ fn occContentionSweep(allocator: std.mem.Allocator) !void {
     }
 }
 
-// Pure re-execution vs Aria deterministic-lock fallback, at fixed
-// threads, across contention. Both must reach the serializable result
-// (drainParallel panics otherwise); the point is the work collapse.
+// Three strategies across contention at fixed threads:
+//   reexec   = fb_threshold 1.0 (never fall back)
+//   always   = fb_threshold 0.0 (fall back on any abort)
+//   aria     = fb_threshold 0.9 (deterministic per-round abort-rate gate)
+// All serializable (drainParallel panics otherwise). The point: the
+// Aria gate should track the *better* of reexec/always per K without
+// being told which — picking optimistic at low/moderate contention and
+// the locking fallback only when a round is conflict-saturated. The
+// 0.9 value is workload-tuned (work size, threads); the faithful part
+// is the deterministic per-round mechanism, not the constant.
 fn occFallbackCompare(allocator: std.mem.Allocator) !void {
     const N: usize = 128;
     const WORK_NS: u64 = 20_000;
     const T: usize = 8;
+    const ARIA_THRESHOLD: f64 = 0.9;
     const ks = [_]usize{ 1, 4, 16, 64, 128 };
     std.debug.print(
-        "\nre-exec vs Aria locking-fallback  (N={d}, {d}t, work={d}µs)\n" ++
-            "  both serializable; fallback trades parallel-but-wasteful for serial-but-minimal\n" ++
+        "\nre-exec vs always-fallback vs Aria-gated  (N={d}, {d}t, work={d}µs, gate={d:.2})\n" ++
+            "  all serializable; Aria gate should auto-pick the better per K\n" ++
             "==============================================================\n",
-        .{ N, T, WORK_NS / 1000 },
+        .{ N, T, WORK_NS / 1000, ARIA_THRESHOLD },
     );
     for (ks) |k| {
-        const re = try drainParallel(allocator, N, k, T, WORK_NS, .reexec);
-        const fb = try drainParallel(allocator, N, k, T, WORK_NS, .fallback);
+        const re = try drainParallel(allocator, N, k, T, WORK_NS, 1.0);
+        const al = try drainParallel(allocator, N, k, T, WORK_NS, 0.0);
+        const ar = try drainParallel(allocator, N, k, T, WORK_NS, ARIA_THRESHOLD);
+        const rems = @as(f64, @floatFromInt(re.wall_ns)) / 1e6;
+        const alms = @as(f64, @floatFromInt(al.wall_ns)) / 1e6;
+        const arms = @as(f64, @floatFromInt(ar.wall_ns)) / 1e6;
+        const best = @min(rems, alms);
+        const tag = if (arms <= best * 1.05) "✓ picks best" else "✗ off best";
         std.debug.print(
-            "  K={d:<3}  reexec: {d:>7.2}ms execs={d:>6} rounds={d:>3}   " ++
-                "fallback: {d:>7.2}ms execs={d:>5} rounds={d:>2}   work {d:>5.1}× less\n",
-            .{
-                k,
-                @as(f64, @floatFromInt(re.wall_ns)) / 1e6,
-                re.execs,
-                re.rounds,
-                @as(f64, @floatFromInt(fb.wall_ns)) / 1e6,
-                fb.execs,
-                fb.rounds,
-                @as(f64, @floatFromInt(re.execs)) / @as(f64, @floatFromInt(fb.execs)),
-            },
+            "  K={d:<3}  reexec {d:>7.2}ms/{d:>5}ex   always {d:>6.2}ms/{d:>4}ex   " ++
+                "aria {d:>6.2}ms/{d:>4}ex r={d:>2}  {s}\n",
+            .{ k, rems, re.execs, alms, al.execs, arms, ar.execs, ar.rounds, tag },
         );
     }
 }
