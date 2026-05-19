@@ -499,6 +499,144 @@ fn occDrainDemo(allocator: std.mem.Allocator) !void {
     std.debug.print("  PASS — resolve is one pure fn between execute and seal\n", .{});
 }
 
+// ─── OCC contention × threads sweep ────────────────────────────────
+//
+// Varies contention (distinct keys K the bag's RMWs hit) × worker
+// threads, measuring drain wall-time / throughput / rounds / work-
+// amplification / speedup. "Work" is a timer-bounded busy-spin =
+// CPU-bound handler (parallel speedup capped by cores — the honest
+// measurement). A sleep would model an I/O-bound handler and scale
+// regardless of cores; swap `spin` for `std.Thread.sleep` to see that.
+// Still the in-memory model (Committed stands in for the blessed layer
+// stack) — this visualizes the doc's contention/parallelism shape, not
+// the real substrate.
+
+fn spin(ns: u64) void {
+    if (ns == 0) return;
+    var t = std.time.Timer.start() catch return;
+    while (t.read() < ns) {} // timer.read() has side effects → not elided
+}
+
+const SweepWorker = struct {
+    bag: []const OccIntent,
+    outs: []OccOut,
+    frozen: *const Committed, // concurrent const reads (no mutation in execute)
+    work_ns: u64,
+    lo: usize,
+    hi: usize,
+};
+
+fn sweepWorker(w: *SweepWorker) void {
+    var i = w.lo;
+    while (i < w.hi) : (i += 1) {
+        w.outs[i] = occExecute(w.frozen, w.bag[i]);
+        spin(w.work_ns);
+    }
+}
+
+const DrainResult = struct { wall_ns: u64, rounds: usize, execs: usize };
+
+fn drainParallel(
+    allocator: std.mem.Allocator,
+    n: usize,
+    k: usize,
+    threads: usize,
+    work_ns: u64,
+) !DrainResult {
+    var c: Committed = .empty;
+    defer c.deinit(allocator);
+
+    // Stable key storage for the whole drain (aborted intents re-enter).
+    const keys = try allocator.alloc([8]u8, n);
+    defer allocator.free(keys);
+    var bag: std.ArrayListUnmanaged(OccIntent) = .empty;
+    defer bag.deinit(allocator);
+    for (0..n) |i| {
+        const key = std.fmt.bufPrint(&keys[i], "c{d}", .{i % k}) catch unreachable;
+        try bag.append(allocator, .{ .tid = i, .key = key });
+    }
+
+    var survivors: std.ArrayListUnmanaged(usize) = .empty;
+    defer survivors.deinit(allocator);
+    var aborted: std.ArrayListUnmanaged(OccIntent) = .empty;
+    defer aborted.deinit(allocator);
+
+    var rounds: usize = 0;
+    var execs: usize = 0;
+    var th: [8]std.Thread = undefined;
+    var ctx: [8]SweepWorker = undefined;
+
+    var timer = try std.time.Timer.start();
+    const start = timer.read();
+    while (bag.items.len > 0) {
+        rounds += 1;
+        execs += bag.items.len;
+        const outs = try allocator.alloc(OccOut, bag.items.len);
+        defer allocator.free(outs);
+
+        const nt = @min(threads, bag.items.len);
+        const chunk = (bag.items.len + nt - 1) / nt;
+        var spawned: usize = 0;
+        var ti: usize = 0;
+        while (ti < nt) : (ti += 1) {
+            const lo = ti * chunk;
+            if (lo >= bag.items.len) break;
+            const hi = @min(lo + chunk, bag.items.len);
+            ctx[ti] = .{
+                .bag = bag.items,
+                .outs = outs,
+                .frozen = &c,
+                .work_ns = work_ns,
+                .lo = lo,
+                .hi = hi,
+            };
+            th[ti] = try std.Thread.spawn(.{}, sweepWorker, .{&ctx[ti]});
+            spawned += 1;
+        }
+        for (0..spawned) |j| th[j].join();
+
+        // ── resolve (serial, caller policy) → seal survivors ──
+        resolve(bag.items, &survivors, &aborted, allocator);
+        for (survivors.items) |idx|
+            c.put(allocator, outs[idx].key, outs[idx].new_val) catch @panic("OOM");
+
+        bag.clearRetainingCapacity();
+        try bag.appendSlice(allocator, aborted.items);
+    }
+    return .{ .wall_ns = timer.read() - start, .rounds = rounds, .execs = execs };
+}
+
+fn occContentionSweep(allocator: std.mem.Allocator) !void {
+    const N: usize = 128;
+    const WORK_NS: u64 = 20_000; // 20µs CPU/handler
+    const ks = [_]usize{ 1, 8, 32, 128 };
+    const ts = [_]usize{ 1, 2, 4, 8 };
+    const cpus = std.Thread.getCpuCount() catch 0;
+
+    std.debug.print(
+        "\nOCC contention × threads sweep  (N={d}, work={d}µs CPU-spin, {d} cpus)\n" ++
+            "  K = distinct keys (K=1 all-conflict → serial fallback; K=N no conflict)\n" ++
+            "==============================================================\n",
+        .{ N, WORK_NS / 1000, cpus },
+    );
+    for (ks) |k| {
+        std.debug.print("  K={d:<3}  (rounds≈⌈N/K⌉)\n", .{k});
+        var base_ns: u64 = 0;
+        for (ts) |t| {
+            const r = try drainParallel(allocator, N, k, t, WORK_NS);
+            if (t == 1) base_ns = r.wall_ns;
+            const ms = @as(f64, @floatFromInt(r.wall_ns)) / 1e6;
+            const cps = @as(f64, @floatFromInt(N)) * 1e9 / @as(f64, @floatFromInt(r.wall_ns));
+            const sx = if (r.wall_ns == 0) 0 else @as(f64, @floatFromInt(base_ns)) /
+                @as(f64, @floatFromInt(r.wall_ns));
+            std.debug.print(
+                "    {d}t  {d:>8.2}ms  {d:>10.0} commit/s  rounds={d:>3}  execs={d:>6}  {d:>5.2}× speedup\n",
+                .{ t, ms, cps, r.rounds, r.execs, sx },
+            );
+        }
+    }
+}
+
 fn benchGetOverlay(allocator: std.mem.Allocator) !Sample {
     const m = try freshManifest(allocator);
     defer destroyManifest(allocator, m);
@@ -923,6 +1061,7 @@ pub fn main() !void {
     }
 
     try occDrainDemo(allocator);
+    try occContentionSweep(allocator);
 
     std.debug.print(
         "\ncontended single-tenant reads (rove kvdirect shape, 200 gets/req)\n" ++
