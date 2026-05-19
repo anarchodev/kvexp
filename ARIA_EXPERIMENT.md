@@ -493,3 +493,104 @@ the intent-log + serial variant already makes them regenerable pure functions,
 and the simulator/tape is the standout product feature, so it is not deferred.
 The compaction coupling and slot-vs-retention choice must be decided in step 1,
 not bolted on later.
+
+## Step-1 prototype specification (intent-log + serial)
+
+Turns the principles above into a buildable contract. Two unknowns cannot be
+closed by writing — they need a code/boundary action and are marked **[SPIKE]**.
+Everything else is pinned here.
+
+### Scope & stubs (the step-1 contract)
+
+In: intent log (stub), concrete envelope, deterministic serial drain, read-set
+capture, the determinism harness, outbox-as-write-set, `bless`/`fold` factoring,
+side-artifact production (blob/hash/index). Stubbed: real raft → append-only
+stub log (never diverges); OCC → serial (no resolve/abort); delta-layer overlay
+→ reuse today's overlay, only split `durabilize`; dispatcher → in-proc sink;
+rove/Loop46 handler → in-proc pure Zig shim.
+
+### Envelope (pinned)
+
+```
+Envelope = {
+  tenant_id : u64,
+  tid       : u64,   // = stub-log index; the deterministic order/id
+  logical_ts: u64,   // monotone, derived from tid/bag position — NOT wall clock
+  seed      : u64,   // derived from (tid, tenant) — deterministic per intent
+  // step-1: no captured-externals slot. Pure handlers only; any need for one
+  // is a step->C/effect-model concern, explicitly out of step 1.
+}
+```
+
+Injection rule (the load-bearing invariant): the handler receives a `Ctx` whose
+`now()`/`rand()`/etc. read **only** from `Envelope`. Ambient clock/RNG/syscall
+access is a purity violation the harness must *detect*, not merely discourage.
+Invariant: handler output is a total function of `(request, cursor-observed
+values, Envelope)`.
+
+### Intent record (pinned)
+
+```
+Intent = { tenant_id, tid, request_bytes, envelope }
+```
+
+No read/write set in the log — those are derived. A *bag* is a contiguous run
+of intents; step-1 bag boundary = explicit flush or fixed N (adaptive cut is
+later). Nothing else is logged.
+
+### Handler ABI — candidate, **[SPIKE]** decision #1
+
+```
+fn handler(req: []const u8, cur: *Cursor, ctx: *Ctx, out: *WriteBuffer)
+     -> Result(Response, DetError)
+```
+
+`WriteBuffer` accumulates puts/deletes + outbox cmds + response (the complete
+deferred effect). `DetError` is a *deterministic* typed error (error response,
+empty write set) — a trap/panic is a bug, not a permitted outcome; the harness
+asserts the error path is deterministic too. The concrete cross-repo binding to
+rove/Loop46 is **not** decided here; the spike uses an in-proc pure Zig fn of
+this shape. Validating this shape against a real rove handler is the first thing
+the spike exists to learn.
+
+### Determinism harness (the gate, build first)
+
+Execute each intent twice, and on two simulated replicas; assert bit-identical
+`(read_set, write_buffer, response, outbox)`. This is the doc's divergence
+tripwire used as a test oracle from day one, and it doubles as the read-set /
+tape capture mechanism (build once, reuse). **Nothing is built on top until the
+harness is green for the stub handlers**, including an ambient-access probe that
+fails a handler which reads a real clock/RNG.
+
+### `bless` / `fold` vs the current overlay — **[SPIKE]** decision #2
+
+Target contract: `bless(upTo)` = mark a prefix authoritative & response-
+releasable (index/pointer move, no LMDB write); `fold(upTo)` = today's
+`durabilize` body (write blessed-undurable state to LMDB) on cadence;
+`flush` = `fold(all)`. Open risk: whether today's `durabilize` — including the
+`main_overlay → draining_overlay → clear` handoff — factors cleanly into
+bless+fold or needs rework. **Resolve by an orientation read of
+`overlay.zig` / `manifest.zig` before refactoring**; do not code against the
+doc's description of `durabilize`, code against the function.
+
+### Speculation interlock in the stub-log world
+
+States per bag: `speculated → proposed → committed | diverged`. Response/outbox
+release gated on `committed`. With the stub log there is no divergence, so
+step-1 validates only the *happy path* of the interlock; the `diverged` →
+drop-speculative-suffix path is step-1.5, when a real log is wired. State this
+honestly — step 1 does not exercise rollback.
+
+### Readiness gate ("comfortable to prototype" = all checked)
+
+1. Determinism harness green on ≥ a handful of stub handlers, two replicas,
+   including the ambient-access probe.
+2. Envelope + Intent schema frozen (above) and `Ctx` injection enforced.
+3. **[SPIKE 1]** Handler ABI shape validated against one real rove/Loop46
+   handler (or an explicit decision to bind later with this shape).
+4. **[SPIKE 2]** `durabilize` → `bless`/`fold` factoring confirmed against the
+   actual current code, not the doc.
+
+1–2 are pure doc/spec and done here. 3–4 are the only things standing between
+this document and a real step-1 prototype; both are bounded, neither is a
+research question.
