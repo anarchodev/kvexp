@@ -765,3 +765,37 @@ it passed 100k intents with zero violations.
 Caveat: this is the **substrate floor**, not end-to-end. Real throughput is
 bounded by raft propose + QuickJS (both already in rove), not by this. The
 value is the isolation: the API shape adds essentially nothing.
+
+## OCC drain demo (runnable resolve-soundness proof)
+
+`src/bench.zig` `occDrainDemo` (runs under `zig build bench`). Shows where the
+platform author inserts OCC: one pure caller-side fn between execute and seal,
+turning the flat loop into a round-drain. The handler is unchanged from the
+non-OCC case — OCC is not in the handler and not in kvexp.
+
+```zig
+while (bag.len > 0) {
+    for (bag) |it| out[i] = execute(it, frozen_snapshot);  // handler, pure
+    resolve(bag) -> (survivors, aborted);                  // ← OCC: caller policy
+    for survivors (tid order): seal(out);                  // = bless
+    bag = aborted;                                         // re-execute next round
+}
+```
+
+Asserted (panics on violation):
+
+- **reorder-only is unsound** — applying all buffers in tid order gives
+  `ctr = 1` for 8 RMWs (7 lost updates). The doc's resolve-soundness claim, as
+  a wrong number.
+- **resolve + re-execution is serializable** — `ctr = 8`.
+- **closed-bag bound + contention cost** — all-conflict drains in *exactly*
+  N=8 rounds (graceful degradation to serial), `36 = N(N+1)/2` executions =
+  the work-amplification paid in CPU rounds inside one propose; every round
+  commits exactly the smallest tid, bag strictly shrinks.
+- **other end of the curve** — disjoint-key bag: 1 round, 8/8 commit, same
+  code.
+
+Scope: the `Committed` map stands in for the blessed layer stack (SPIKE 2
+showed it exists). The demo isolates the OCC algorithm + insertion point and
+the soundness/termination math; it does **not** exercise the real delta-layer
+snapshot-as-cursor, raft, or speculative rounds (step-2, separately scoped).
