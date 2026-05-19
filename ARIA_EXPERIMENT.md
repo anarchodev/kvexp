@@ -604,20 +604,57 @@ No read/write set in the log — those are derived. A *bag* is a contiguous run
 of intents; step-1 bag boundary = explicit flush or fixed N (adaptive cut is
 later). Nothing else is logged.
 
-### Handler ABI — candidate, **[SPIKE]** decision #1
+### Handler ABI — **[SPIKE 1] RESOLVED (strongly positive)**
+
+Read of `~/src/rove` `src/js/dispatcher.zig`, `globals/kv.js`,
+`src/tape/root.zig`, `docs/unified-effect-gating.md`. The candidate Zig
+signature was the wrong abstraction: the handler is **JS bytecode**, the
+contract is `Dispatcher.runOutcome` (`dispatcher.zig:362`):
 
 ```
-fn handler(req: []const u8, cur: *Cursor, ctx: *Ctx, out: *WriteBuffer)
-     -> Result(Response, DetError)
+runOutcome(kv: *KvStore, txn: *TrackedTxn, writeset: *WriteSet,
+           bytecode, …, request: Request, budget: *Budget) -> RunOutcome
 ```
 
-`WriteBuffer` accumulates puts/deletes + outbox cmds + response (the complete
-deferred effect). `DetError` is a *deterministic* typed error (error response,
-empty write set) — a trap/panic is a bug, not a permitted outcome; the harness
-asserts the error path is deterministic too. The concrete cross-repo binding to
-rove/Loop46 is **not** decided here; the spike uses an in-proc pure Zig fn of
-this shape. Validating this shape against a real rove handler is the first thing
-the spike exists to learn.
+Handler = ES module, named export picked by name, JSON args, **return value =
+response body**, status/headers via ambient `response` global. Effectively a
+pure `(request, args, kv) -> value`. The mapping to the doc's model, and what
+already exists in rove:
+
+- **`WriteBuffer` already exists = `kv_mod.WriteSet`.** `kv.set/kv.delete` go
+  through `txn` (local durability + undo) **AND** `writeset` (raft)
+  (`dispatcher.zig:332-334`). Today rove proposes the **writeset** to raft —
+  i.e., rove is *already* the doc's "outcome / passive" cell.
+- **The determinism envelope already exists.** `Date.now`/`Math.random` are
+  **overridden globals reseeded per request**; `Request` carries `prng_seed`
+  and a pre-minted deterministic `request_id` (webhook/outbox ids =
+  `sha256(request_id‖call_index)`, replay-stable) (`dispatcher.zig:121,136-150`).
+  The doc's load-bearing "inject the envelope, forbid ambient clock/RNG" is
+  production reality, not a thing to design.
+- **The replay tape already exists.** `rove-tape` (`src/tape/root.zig`) captures
+  per-channel non-determinism (`kv_tape`/`date_tape`/`math_random_tape`/
+  `crypto_random_tape`/`module_tape`); instrumented globals record on capture
+  and read-from-tape on replay; persisted via `TapeRefs.*_hex` or discarded.
+  This **is** the doc's Tier-1 per-request hermetic replay — already built.
+- **The speculation interlock is already designed.** `docs/unified-effect-
+  gating.md` (effect buffering + one seq-keyed park + drain, gate on
+  `committedSeq() >= seq`, discard on fault/timeout) is exactly the doc's
+  "nothing speculative escapes until committed."
+- **Batching exists** (savepoint-per-handler per tick, fsync amortized) and
+  **cross-tenant is an explicit non-default path** (`platform.scope(id).kv`,
+  separate `root_writeset`) — consistent with the TCC-on-top framing.
+- `DetError` ≈ `DispatchError` (`JsException` / `Interrupted` CPU-budget).
+
+**Scope refinement (the important consequence).** rove already implements:
+the determinism capture, Tier-1 tape replay, *and* outcome-logging-to-raft. The
+experiment therefore narrows precisely to **(a)** stop proposing the writeset;
+propose the intent (request + the `prng_seed`/`request_id` rove already mints)
+and re-derive the writeset on followers by re-running the deterministic handler
+(the active-replication swap), and **(b)** the delta-layer overlay (step 2 — the
+big rock per SPIKE 2). Everything the doc treated as load-bearing-and-unbuilt
+(envelope injection, tape, effect gate) is already in rove. The harness still
+gets built first as the oracle, but it now validates a swap on a substrate that
+already captures the right things — not a green-field determinism contract.
 
 ### Determinism harness (the gate, build first)
 
@@ -689,12 +726,16 @@ honestly — step 1 does not exercise rollback.
 1. Determinism harness green on ≥ a handful of stub handlers, two replicas,
    including the ambient-access probe.
 2. Envelope + Intent schema frozen (above) and `Ctx` injection enforced.
-3. **[SPIKE 1]** Handler ABI shape validated against one real rove/Loop46
-   handler (or an explicit decision to bind later with this shape).
+3. ~~**[SPIKE 1]** Handler ABI vs a real rove handler~~ **DONE** — resolved
+   strongly positive: contract is `Dispatcher.runOutcome` + JS globals; the
+   envelope, tape, and effect-gate already exist in rove (see resolved
+   subsection). Experiment narrows to the active-replication swap + step-2.
 4. ~~**[SPIKE 2]** `durabilize` → `bless`/`fold` factoring~~ **DONE** —
-   resolved positive (see the resolved subsection above): no `durabilize`
-   rework; step 1 is feed-replacement + renaming over reused mechanism.
+   resolved positive: no `durabilize` rework; step 1 is feed-replacement +
+   renaming over reused mechanism.
 
-1–2 are pure doc/spec and done here. SPIKE 2 is now closed positive. **SPIKE 1
-(handler ABI vs a real rove handler) is the sole remaining blocker** to a real
-step-1 prototype; it is bounded, not a research question.
+1–2 are pure doc/spec and done here. **Both spikes are closed positive.** No
+prototype blockers remain that are research questions. The next concrete action
+is the determinism harness (oracle), then the writeset→intent propose swap in
+rove’s dispatch path, with the delta-layer overlay (step 2) as the separately
+scoped large refactor.
