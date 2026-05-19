@@ -315,6 +315,84 @@ Net: the decision is *which replication style*, not *which CC algorithm*.
 Everything else — abort curves, TicToc/Aria specifics, the OCC axis — is
 downstream of that one choice.
 
+## API surface / abstraction boundary
+
+Preserve the taste the current API already got right: kvexp exposes
+**mechanism**, the caller owns **policy**, the intended usage is a **recipe**
+(like "speculative apply" today), not baked in. Just move the boundary to where
+the new model's policy lives: OCC, bag formation, and I-frame persistence are
+all the caller's.
+
+Two reframings are the heart of it; the rest is nouns and verbs.
+
+1. **No speculative `put`.** kvexp does not execute intents — the caller's
+   handler does. The write primitive is *execute handlers against a cursor into
+   private buffers, then seal*. kvexp owns the seal (atomic, ordered, into one
+   immutable layer); the caller owns execution. `get` survives via a cursor.
+2. **`durabilize` factors into `bless` + `fold`.** The old call conflated *make
+   authoritative* (cheap pointer move, on raft commit) with *make durable*
+   (LMDB write, on cadence). The layer model separates them; the caller controls
+   each independently. The new API is `durabilize`, correctly factored.
+
+```
+// Read — cursor IS the snapshot (snapshot-as-position)
+manifest.cursorAt(tenant, layer|raftIdx) -> Cursor
+cursor.get(key) -> ?value
+cursor.withReadSetCapture()        // opt-in/round; cost = every get logged;
+                                   // records value-or-ABSENT; mechanism only
+
+// Write — execute-then-seal
+roundCtx(tenant) -> Round          // per-tenant round scope (see lease note)
+round.buffer() -> WriteBuffer      // one private buffer per intent
+round.seal(orderedSurvivorBuffers) -> Layer   // caller's OCC already chose
+                                              // survivors+order; kvexp merges
+
+// Four stack verbs (bless/drop/fold = durabilize, factored)
+stack.splice(Layer)        // append unblessed (seal output, speculative tip)
+stack.bless(upToLayer)     // authoritative — on raft commit
+stack.drop(fromLayer)      // discard unblessed suffix — on raft divergence
+stack.fold(upToLayer)      // compact blessed layers into LMDB — on cadence
+
+// Artifacts — kvexp produces bytes; caller owns their fate (no external I/O)
+stack.serialize(from,to,envelope) -> blob   // an I-frame
+manifest.loadIFrame(blob) -> base
+stack.layerHash(Layer) -> digest            // tripwire artifact
+stack.tape(round,request,envelope) -> blob  // per-request read-set tape
+stack.index() -> [{layerRange,raftIdxRange,hash}]   // the sync/seek table
+```
+
+- **OCC lives caller-side.** kvexp returns captured read-sets and accepts an
+  ordered survivor list into `seal`. Conflict rule / reorder / aging / bag-cut
+  are the caller's. Ship the Aria rule as an *optional* `occ` helper on top of
+  these primitives, never in core.
+- **I-frame persistence lives caller-side.** kvexp produces blob + hash + index,
+  deterministic and content-addressable; never does external I/O (an effect,
+  off the determinism oasis). Caller owns cadence, destination, and the
+  slot-vs-retention coupling to compaction.
+- **Lease fate (why this is incremental).** Serial variant (step 1): the
+  per-tenant lease is *unchanged*; the only API delta is execute-then-seal vs
+  `put` and bless+fold vs `durabilize` — a small mechanical migration with the
+  shape already liked. OCC variant: the lease stops being a mutex and becomes
+  `roundCtx`, a round *scope*, not serialization. The abstraction widens
+  incrementally over the same nouns.
+
+Recipe (README, analog of today's speculative-apply block):
+
+```
+cur = cursorAt(tenant, head).withReadSetCapture()
+for intent in bag:  buf[i] = run_handler(intent, cur, round.buffer())
+survivors = caller_OCC(readsets, buffers)          # caller policy
+L = round.seal(survivors); stack.splice(L)         # speculative tip
+propose(bag, envelope)                              # caller's raft
+on commit:  stack.bless(L); maybe fold(...); maybe persist serialize()/index()
+on diverge: stack.drop(L)
+```
+
+One-line boundary: **kvexp owns the deterministic layered substrate (cursors,
+seal, the four verbs, artifact bytes + index); the caller owns execution, OCC,
+bag/ordering, raft, and persistence.** Same mechanism-vs-policy line as today,
+moved to where the new policy is.
+
 ## Honest costs / open seams
 
 - **N× follower compute.** Intent-logging makes every replica re-execute every
