@@ -723,19 +723,19 @@ fn drainParallel(
 }
 
 fn occContentionSweep(allocator: std.mem.Allocator) !void {
-    // 1ms/item handler. N kept small: all-conflict re-exec is N²/2K
-    // executions × 1ms — still blows up at large N (that IS the lesson).
+    // 100µs/item handler. all-conflict re-exec is N²/2K executions ×
+    // work — still blows up at large N (that IS the lesson).
     const N: usize = 16;
-    const WORK_NS: u64 = 1_000_000; // 1ms CPU/handler
+    const WORK_NS: u64 = 100_000; // 100µs CPU/handler
     const ks = [_]usize{ 1, 4, 8, 16 };
     const ts = [_]usize{ 1, 2, 4, 8 };
     const cpus = std.Thread.getCpuCount() catch 0;
 
     std.debug.print(
-        "\nOCC contention × threads sweep  (N={d}, work={d}ms CPU-spin, {d} cpus)\n" ++
+        "\nOCC contention × threads sweep  (N={d}, work={d}µs CPU-spin, {d} cpus)\n" ++
             "  K = distinct keys (K=1 all-conflict → serial fallback; K=N no conflict)\n" ++
             "==============================================================\n",
-        .{ N, WORK_NS / 1_000_000, cpus },
+        .{ N, WORK_NS / 1000, cpus },
     );
     for (ks) |k| {
         std.debug.print("  K={d:<3}  (rounds≈⌈N/K⌉)\n", .{k});
@@ -766,9 +766,9 @@ fn occContentionSweep(allocator: std.mem.Allocator) !void {
 // 0.9 value is workload-tuned (work size, threads); the faithful part
 // is the deterministic per-round mechanism, not the constant.
 fn occFallbackCompare(allocator: std.mem.Allocator) !void {
-    // 1ms/item handler. N=32: enough to show the N²/2K work blow-up.
+    // 100µs/item handler. N=32: enough to show the N²/2K work blow-up.
     const N: usize = 32;
-    const WORK_NS: u64 = 1_000_000; // 1ms CPU/handler
+    const WORK_NS: u64 = 100_000; // 100µs CPU/handler
     const T: usize = 8;
     const ARIA_THRESHOLD: f64 = 0.9;
     const ks = [_]usize{ 1, 4, 8, 16, 32 };
@@ -781,10 +781,10 @@ fn occFallbackCompare(allocator: std.mem.Allocator) !void {
     }.f;
 
     std.debug.print(
-        "\nreq/s: re-exec vs always-fallback vs Aria-gated  (N={d}, {d}t, work={d}ms, gate={d:.2})\n" ++
+        "\nreq/s: re-exec vs always-fallback vs Aria-gated  (N={d}, {d}t, work={d}µs, gate={d:.2})\n" ++
             "  all serializable; Aria gate should auto-pick the better req/s per K\n" ++
             "==============================================================\n",
-        .{ N, T, WORK_NS / 1_000_000, ARIA_THRESHOLD },
+        .{ N, T, WORK_NS / 1000, ARIA_THRESHOLD },
     );
     for (ks) |k| {
         const re = try drainParallel(allocator, N, k, T, WORK_NS, 1.0);
