@@ -176,6 +176,39 @@ Exactly-once decomposition:
 - result observation: exactly-once (ingest dedupes on the deterministic
   outbox id)
 
+### Cross-tenant: TCC on top (deliberately outside the deterministic core)
+
+Cross-tenant atomicity is **not** a property of the core and is not pursued via
+a deterministic global sequencer (the Calvin/SLOG research line). It is handled
+by a **TCC (Try-Confirm-Cancel) coordinator layered on top** — which is not a
+new mechanism but the saga/outbox boundary above, *instantiated*:
+
+- Try / Confirm / Cancel are each **ordinary per-tenant logged intents**. A
+  store neither knows nor cares they belong to a cross-tenant saga: Try writes a
+  tentative reservation, Confirm promotes it, Cancel compensates.
+- The coordinator is a saga orchestrator on the **non-deterministic side**,
+  talking to each store only through the outbox/result-intent boundary.
+- **Load-bearing constraint:** the coordinator interacts with a store *only*
+  through logged intents — never a side channel into execution. This is the
+  dispatcher's determinism-boundary discipline reused, and it is what keeps each
+  tenant an independently replayable, replica-deterministic SM *even though the
+  saga spanning them is not*. Per-tenant determinism is preserved precisely
+  because the coordinator's nondeterminism (race outcome, crashes, retries) is
+  laundered into each tenant's log as ordinary Try/Confirm/Cancel intents.
+
+**Recorded trade:** this gives up cross-tenant *serializability* (a visible
+window of Try'd-but-not-Confirmed state) and buys back *atomicity* (all-or-
+nothing via reservations), not isolation. Deliberate: cross-tenant is the rare
+exception, not the hot path. The "sagas, not transactions" honest-cost is
+exactly the semantics being accepted.
+
+Bonus from the substrate: TCC participants are durable, replicated,
+replay-closed SMs, so reservations are deterministically durable, Confirm/Cancel
+are idempotent by construction (dedupe on saga/branch id), and the coordinator
+recovers by replaying its own intent stream — the exactly-once decomposition
+above covers its delivery for free. Properties a typical TCC deployment
+hand-builds fall out of the substrate.
+
 ## Deterministic side-artifacts: seeking, cadence, compaction
 
 Everything reconstructable from the intent log is a **memoized pure function of
