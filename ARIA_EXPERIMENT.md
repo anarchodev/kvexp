@@ -739,3 +739,29 @@ prototype blockers remain that are research questions. The next concrete action
 is the determinism harness (oracle), then the writeset→intent propose swap in
 rove’s dispatch path, with the delta-layer overlay (step 2) as the separately
 scoped large refactor.
+
+## Benchmark: JS-free substrate floor (`zig build bench`)
+
+`src/bench.zig` `benchIntentSerial` / `benchIntentDetCheck`: a pure-Zig
+stand-in for the JS handler exercising execute→seal→bless over current kvexp
+primitives. No raft, no JS, no delta-layers — isolates the cost of the *API
+shape itself*. ReleaseFast, 1 tenant, in-memory `main_overlay`:
+
+| scenario | ops/sec | p50 | p99 |
+|---|---|---|---|
+| `put+commit` (baseline: 1 blind put/txn) | 2.86M | 160ns | 1.94µs |
+| `intent+seal` (rove shape: get→WriteBuffer→commit) | 2.44M | 340ns | 530ns |
+| `intent+det-check` (run-twice + assert eq) | 1.99M | 430ns | 580ns |
+
+Takeaways: (1) the execute→seal→bless shape expresses cleanly over current
+primitives with **no new kvexp machinery** — running-code confirmation of
+SPIKE 2. (2) API-shape overhead is near-zero: `intent+seal` does strictly more
+work (a real RMW + a second write + the WriteBuffer indirection) than the blind
+baseline yet runs ~0.85× with a *tighter* tail; the wrapper isn't the cost.
+(3) The determinism tripwire (run-twice + byte-eq) costs ~0.8× — cheap enough
+to leave on continuously as a test oracle, validating the harness-first plan;
+it passed 100k intents with zero violations.
+
+Caveat: this is the **substrate floor**, not end-to-end. Real throughput is
+bounded by raft propose + QuickJS (both already in rove), not by this. The
+value is the isolation: the API shape adds essentially nothing.
