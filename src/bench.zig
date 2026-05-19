@@ -601,12 +601,18 @@ fn poolWorker(p: *Pool, idx: usize) void {
 
 const DrainResult = struct { wall_ns: u64, rounds: usize, execs: usize };
 
+const DrainMode = enum {
+    reexec, // pure closed-bag re-execution (abort → retry next round)
+    fallback, // Aria deterministic-lock fallback for the conflicting subset
+};
+
 fn drainParallel(
     allocator: std.mem.Allocator,
     n: usize,
     k: usize,
     threads: usize,
     work_ns: u64,
+    mode: DrainMode,
 ) !DrainResult {
     var c: Committed = .empty;
     defer c.deinit(allocator);
@@ -667,11 +673,42 @@ fn drainParallel(
                 try nextbag.append(allocator, it);
         }
         bag.clearRetainingCapacity();
-        try bag.appendSlice(allocator, nextbag.items);
+        if (mode == .fallback and nextbag.items.len > 0) {
+            // Aria deterministic-lock fallback. Trigger simplified to
+            // "first round with aborts" (real Aria uses an abort-rate
+            // threshold; the decision is deterministic either way since
+            // the round's abort count is). The conflicting subset is
+            // serialized in **tid order** (deterministic — NOT 2PL's
+            // wall-clock lock order) and executed ONCE each, reading
+            // predecessors' writes (not the frozen snapshot), so every
+            // one commits: ~|subset| execs instead of an abort storm.
+            std.mem.sort(OccIntent, nextbag.items, {}, struct {
+                fn lt(_: void, a: OccIntent, b: OccIntent) bool {
+                    return a.tid < b.tid;
+                }
+            }.lt);
+            for (nextbag.items) |it| {
+                const o = occExecute(&c, it);
+                spin(work_ns); // handler pays the same CPU in fallback
+                c.put(allocator, o.key, o.new_val) catch @panic("OOM");
+            }
+            execs += nextbag.items.len;
+            rounds += 1;
+            // bag stays empty → loop exits
+        } else {
+            try bag.appendSlice(allocator, nextbag.items);
+        }
     }
     pool.stop = true;
     pool.bar.wait(); // final B1: workers wake, see stop, return
     for (0..threads) |t| th[t].join();
+
+    // Serializability check (asserts survive ReleaseFast — explicit).
+    var sum: u64 = 0;
+    var vit = c.valueIterator();
+    while (vit.next()) |v| sum += v.*;
+    if (sum != n) std.debug.panic("drain not serializable: sum={d} want={d}", .{ sum, n });
+
     return .{ .wall_ns = timer.read() - start, .rounds = rounds, .execs = execs };
 }
 
@@ -692,7 +729,7 @@ fn occContentionSweep(allocator: std.mem.Allocator) !void {
         std.debug.print("  K={d:<3}  (rounds≈⌈N/K⌉)\n", .{k});
         var base_ns: u64 = 0;
         for (ts) |t| {
-            const r = try drainParallel(allocator, N, k, t, WORK_NS);
+            const r = try drainParallel(allocator, N, k, t, WORK_NS, .reexec);
             if (t == 1) base_ns = r.wall_ns;
             const ms = @as(f64, @floatFromInt(r.wall_ns)) / 1e6;
             const cps = @as(f64, @floatFromInt(N)) * 1e9 / @as(f64, @floatFromInt(r.wall_ns));
@@ -703,6 +740,40 @@ fn occContentionSweep(allocator: std.mem.Allocator) !void {
                 .{ t, ms, cps, r.rounds, r.execs, sx },
             );
         }
+    }
+}
+
+// Pure re-execution vs Aria deterministic-lock fallback, at fixed
+// threads, across contention. Both must reach the serializable result
+// (drainParallel panics otherwise); the point is the work collapse.
+fn occFallbackCompare(allocator: std.mem.Allocator) !void {
+    const N: usize = 128;
+    const WORK_NS: u64 = 20_000;
+    const T: usize = 8;
+    const ks = [_]usize{ 1, 4, 16, 64, 128 };
+    std.debug.print(
+        "\nre-exec vs Aria locking-fallback  (N={d}, {d}t, work={d}µs)\n" ++
+            "  both serializable; fallback trades parallel-but-wasteful for serial-but-minimal\n" ++
+            "==============================================================\n",
+        .{ N, T, WORK_NS / 1000 },
+    );
+    for (ks) |k| {
+        const re = try drainParallel(allocator, N, k, T, WORK_NS, .reexec);
+        const fb = try drainParallel(allocator, N, k, T, WORK_NS, .fallback);
+        std.debug.print(
+            "  K={d:<3}  reexec: {d:>7.2}ms execs={d:>6} rounds={d:>3}   " ++
+                "fallback: {d:>7.2}ms execs={d:>5} rounds={d:>2}   work {d:>5.1}× less\n",
+            .{
+                k,
+                @as(f64, @floatFromInt(re.wall_ns)) / 1e6,
+                re.execs,
+                re.rounds,
+                @as(f64, @floatFromInt(fb.wall_ns)) / 1e6,
+                fb.execs,
+                fb.rounds,
+                @as(f64, @floatFromInt(re.execs)) / @as(f64, @floatFromInt(fb.execs)),
+            },
+        );
     }
 }
 
@@ -1131,6 +1202,7 @@ pub fn main() !void {
 
     try occDrainDemo(allocator);
     try occContentionSweep(allocator);
+    try occFallbackCompare(allocator);
 
     std.debug.print(
         "\ncontended single-tenant reads (rove kvdirect shape, 200 gets/req)\n" ++
