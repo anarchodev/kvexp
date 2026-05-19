@@ -393,6 +393,50 @@ seal, the four verbs, artifact bytes + index); the caller owns execution, OCC,
 bag/ordering, raft, and persistence.** Same mechanism-vs-policy line as today,
 moved to where the new policy is.
 
+### Resolve must support re-execution, not just reorder (soundness)
+
+Deterministic OCC is not one shape. Three families:
+
+- **A — execute once, then reorder/select.** Aria main path: reorder a
+  serialization order over already-computed read/write sets; losers abort to the
+  next round. Buffer contents never change.
+- **B — pre-assign version order, execute once with dependency-wait.** Bohm,
+  Caracal. A deterministic pass decides per-record version producers *before*
+  execution; readers block until their assigned version is produced. Requires
+  write sets known a priori.
+- **C — execute, then deterministically re-run a conflicting subset.** Aria's
+  *fallback* (Calvin-like re-execution of the conflicting subset under high
+  abort rate); Calvin **OLLP** (reconnaissance run → execute → restart on
+  changed access set).
+
+**Soundness condition (the reason this matters):** a buffer was computed against
+the frozen S_{R-1}. If resolution serializes a survivor's write to key `k`
+before txn T and T read `k`, T's buffer is *stale*. Applying it as-is is wrong.
+The OCC rule has only two sound moves — **abort** T (Aria's RAW∧WAR is exactly
+"this buffer is now invalid"), or **re-run** T against the post-write value. An
+API that can only select/order fixed buffers is therefore not just restrictive,
+it is subtly **unsound** in the general case (it forces abort-every-RAW or
+apply-stale).
+
+Consequence: **re-execution against an advanced cursor must be a first-class
+move in `resolve`, not an afterthought.** It already is — the internal-round
+inner loop (round R+1 re-executes the not-yet-committed subset against the
+cursor pinned at L_R) is exactly that move. Reorder-only / re-run-subset /
+abort-to-next-round are three *policies* over one mechanism; A and C are both
+just policies the caller picks. So `seal(orderedSurvivors)` must not be the only
+resolve-side primitive — the round must expose mid-resolve re-execution, stated
+explicitly so nobody builds the unsound selection-only version. Reorder-only is
+the cheap fast path; re-run is the mandatory completeness path.
+
+**B is out of scope, deliberately.** The substrate covers A and C cleanly but
+cannot express B: B interleaves execution with a pre-decided version graph and
+blocks readers mid-execution (a different, versioned/blocking read-path
+contract; order decided *before* execution). B's precondition — statically known
+write sets — does not hold for general Loop46 handlers (dependent reads); a
+recon run to discover them is itself re-execution and collapses B toward C.
+Excluding B is a conscious scoping decision recorded here, not an accident of
+API shape.
+
 ## Honest costs / open seams
 
 - **N× follower compute.** Intent-logging makes every replica re-execute every
