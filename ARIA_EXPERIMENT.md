@@ -628,16 +628,53 @@ tape capture mechanism (build once, reuse). **Nothing is built on top until the
 harness is green for the stub handlers**, including an ambient-access probe that
 fails a handler which reads a real clock/RNG.
 
-### `bless` / `fold` vs the current overlay — **[SPIKE]** decision #2
+### `bless` / `fold` vs the current overlay — **[SPIKE 2] RESOLVED (positive)**
 
-Target contract: `bless(upTo)` = mark a prefix authoritative & response-
-releasable (index/pointer move, no LMDB write); `fold(upTo)` = today's
-`durabilize` body (write blessed-undurable state to LMDB) on cadence;
-`flush` = `fold(all)`. Open risk: whether today's `durabilize` — including the
-`main_overlay → draining_overlay → clear` handoff — factors cleanly into
-bless+fold or needs rework. **Resolve by an orientation read of
-`overlay.zig` / `manifest.zig` before refactoring**; do not code against the
-doc's description of `durabilize`, code against the function.
+Orientation read done: `manifest.zig` `durabilize` (795–943),
+`Txn.commit`/`rollback` (1584–1701), `TenantState` (1052–1120), `overlay.zig`
+(full). Findings, better than the doc feared:
+
+- **The bless/fold split already physically exists — it is not a `durabilize`
+  surgery.** "Make authoritative" today is **`Txn.commit` slow path**
+  (`manifest.zig:1622` `Overlay.moveInto(&self.overlay, &ts.main_overlay)`), no
+  LMDB. "Make durable" is **`durabilize` → LMDB** (878–921). So `bless` ≈ the
+  existing commit→`main_overlay` move; `fold` ≈ `durabilize` *as-is*. The doc's
+  framed risk ("does durabilize factor?") was mis-aimed: durabilize **is**
+  fold and needs no split. What changes for step 1 is only *what feeds
+  `main_overlay`* — the per-tenant **Txn chain** is replaced by **intent
+  replay** into `main_overlay`; `durabilize`/`fold` stays essentially intact,
+  including its desirable global-batch shape (one LMDB write txn across all
+  tenants + watermark stamp at 915–919).
+- **`draining_overlay` is a degenerate depth-1 layer stack.** The
+  `main → draining → clear`-after-commit handoff (840–913, deferred clear
+  850–859) is exactly the doc's "sealed layer stays in the read walk until the
+  fold confirms, then drop" — confirmed real and working. The delta-layer model
+  generalizes this from depth-1 to depth-N; it does not invent it.
+- **`Overlay` is reusable unchanged as a single layer's contents** (key →
+  value|tombstone, owns bytes, `moveInto` = ordered merge — `overlay.zig`
+  48–194). Step 1 needs **no `Overlay` changes**: lease, `Overlay`, and
+  `durabilize` shape are all reused. This confirms the doc's "step 1 = lease
+  unchanged, small mechanical migration" claim against the code.
+- **The genuine big rock is step 2, and it is correctly already a separate
+  step.** The read walk is an ad-hoc 4-way sequence hand-coded in `Txn.get`
+  (1251–1350) / `scanPrefix` (1350+) with `draining_overlay` special-cased — not
+  a generic layer list. The immutable-stack + snapshot-as-cursor model means
+  rewriting the read path, prefix cursor, `openSnapshot`, and the read-view
+  machinery, and changing `Overlay` from mutable-`moveInto` to
+  sealed-immutable-refcounted. Reachable, **not** a step-1 prerequisite, but the
+  largest and most test-sensitive change in the program.
+- **New small scoping item surfaced (not a blocker):** `Txn.commit`'s
+  read-only + speculation-free **fast path** (1614–1619, with
+  `canSkipRaftPropose`) lets a pure-read Txn skip raft entirely. Under
+  intent-logging there is no per-Txn chain; this optimization must be
+  consciously re-derived as "a pure-read intent is not logged/proposed" or
+  explicitly dropped. Record as a step-1 design decision.
+- **Recovery model is already raft-replay** (`durabilize` errdefer → `poison`,
+  799–802) — fully compatible with intent-logging; no conflict.
+
+Net: SPIKE 2 is positive. No risky `durabilize` rework; step 1 is a
+feed-replacement + renaming over reused mechanism. The doc's step-2 estimate
+(the layer-stack/read-path rewrite is the real cost) is confirmed accurate.
 
 ### Speculation interlock in the stub-log world
 
@@ -654,9 +691,10 @@ honestly — step 1 does not exercise rollback.
 2. Envelope + Intent schema frozen (above) and `Ctx` injection enforced.
 3. **[SPIKE 1]** Handler ABI shape validated against one real rove/Loop46
    handler (or an explicit decision to bind later with this shape).
-4. **[SPIKE 2]** `durabilize` → `bless`/`fold` factoring confirmed against the
-   actual current code, not the doc.
+4. ~~**[SPIKE 2]** `durabilize` → `bless`/`fold` factoring~~ **DONE** —
+   resolved positive (see the resolved subsection above): no `durabilize`
+   rework; step 1 is feed-replacement + renaming over reused mechanism.
 
-1–2 are pure doc/spec and done here. 3–4 are the only things standing between
-this document and a real step-1 prototype; both are bounded, neither is a
-research question.
+1–2 are pure doc/spec and done here. SPIKE 2 is now closed positive. **SPIKE 1
+(handler ABI vs a real rove handler) is the sole remaining blocker** to a real
+step-1 prototype; it is bounded, not a research question.
