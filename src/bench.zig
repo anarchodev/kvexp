@@ -723,11 +723,12 @@ fn drainParallel(
 }
 
 fn occContentionSweep(allocator: std.mem.Allocator) !void {
-    // 100µs/item handler. all-conflict re-exec is N²/2K executions ×
-    // work — still blows up at large N (that IS the lesson).
-    const N: usize = 16;
+    // 100µs/item handler. N=256 so early rounds are wide enough to use
+    // 16 threads (N >> threads); all-conflict re-exec is N²/2K
+    // executions × work, capped here at ~3s for the K=1 1t cell.
+    const N: usize = 256;
     const WORK_NS: u64 = 100_000; // 100µs CPU/handler
-    const ks = [_]usize{ 1, 4, 8, 16 };
+    const ks = [_]usize{ 1, 16, 64, 256 };
     const ts = [_]usize{ 1, 2, 4, 8, 16 };
     const cpus = std.Thread.getCpuCount() catch 0;
 
@@ -766,12 +767,12 @@ fn occContentionSweep(allocator: std.mem.Allocator) !void {
 // 0.9 value is workload-tuned (work size, threads); the faithful part
 // is the deterministic per-round mechanism, not the constant.
 fn occFallbackCompare(allocator: std.mem.Allocator) !void {
-    // 100µs/item handler. N=32: enough to show the N²/2K work blow-up.
-    const N: usize = 32;
+    // 100µs/item handler. N=256 so 16t has room (N >> T).
+    const N: usize = 256;
     const WORK_NS: u64 = 100_000; // 100µs CPU/handler
     const T: usize = 16;
     const ARIA_THRESHOLD: f64 = 0.9;
-    const ks = [_]usize{ 1, 4, 8, 16, 32 };
+    const ks = [_]usize{ 1, 16, 64, 128, 256 };
 
     const rps = struct {
         fn f(n: usize, wall_ns: u64) f64 {
