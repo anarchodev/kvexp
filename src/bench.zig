@@ -123,7 +123,7 @@ fn benchPutCommit(allocator: std.mem.Allocator) !Sample {
     while (i < ops) : (i += 1) {
         const key = writeKey(&key_buf, i);
         const op_start = timer.read();
-        var t = try lease.beginTxn();
+        const t = try lease.beginTxn();
         try t.put(key, &value);
         try t.commit();
         latencies[i] = timer.read() - op_start;
@@ -158,7 +158,7 @@ fn benchPutBatch(allocator: std.mem.Allocator) !Sample {
     var i: usize = 0;
     var c: usize = 0;
     while (c < commits) : (c += 1) {
-        var t = try lease.beginTxn();
+        const t = try lease.beginTxn();
         var j: usize = 0;
         while (j < batch_size) : (j += 1) {
             const key = writeKey(&key_buf, i);
@@ -179,6 +179,163 @@ fn benchPutBatch(allocator: std.mem.Allocator) !Sample {
     };
 }
 
+// ─── rove-pattern (JS-free) ────────────────────────────────────────
+//
+// Proves the doc's step-1 API shape (execute → seal → bless) over
+// kvexp's *current* primitives, with a pure-Zig stand-in for the JS
+// handler. No raft, no JS, no delta-layers. Maps to rove's real
+// contract: handler reads via a cursor (`Txn`), writes accumulate in a
+// WriteBuffer (rove `WriteSet`), the buffer is sealed onto the Txn and
+// `commit()` is the bless analog (→ main_overlay; `durabilize` = fold).
+// Determinism envelope is injected (seed), never ambient — same rule
+// rove enforces via its Date.now/Math.random overrides.
+
+const Envelope = struct { seed: u64 };
+const Intent = struct { req: []const u8, env: Envelope };
+
+const WBEntry = struct { key: []const u8, val: []const u8 };
+const WriteBuffer = struct {
+    e: [4]WBEntry = undefined,
+    len: usize = 0,
+    fn put(self: *WriteBuffer, k: []const u8, v: []const u8) void {
+        self.e[self.len] = .{ .key = k, .val = v };
+        self.len += 1;
+    }
+    fn reset(self: *WriteBuffer) void {
+        self.len = 0;
+    }
+    fn eql(a: *const WriteBuffer, b: *const WriteBuffer) bool {
+        if (a.len != b.len) return false;
+        for (a.e[0..a.len], b.e[0..b.len]) |x, y| {
+            if (!std.mem.eql(u8, x.key, y.key)) return false;
+            if (!std.mem.eql(u8, x.val, y.val)) return false;
+        }
+        return true;
+    }
+};
+
+const HANDLER_SHARDS: u64 = 256;
+
+// The pure-Zig "handler". Deterministic in (intent, envelope, reads).
+// Read-modify-write a sharded counter + write a per-request record —
+// the realistic "get then put" shape, unlike blind put+commit.
+fn roveHandler(
+    allocator: std.mem.Allocator,
+    t: *kvexp.Txn,
+    intent: Intent,
+    wb: *WriteBuffer,
+    scratch: *RoveScratch,
+) !void {
+    const shard = intent.env.seed % HANDLER_SHARDS;
+    const ckey = std.fmt.bufPrint(&scratch.ckey, "counter/{d:0>3}", .{shard}) catch unreachable;
+    var n: u64 = 0;
+    if (try t.get(allocator, ckey)) |cur| {
+        n = std.fmt.parseInt(u64, cur, 10) catch 0;
+        allocator.free(cur);
+    }
+    n += 1;
+    const cval = std.fmt.bufPrint(&scratch.cval, "{d:0>20}", .{n}) catch unreachable;
+    wb.put(ckey, cval);
+    const rkey = std.fmt.bufPrint(&scratch.rkey, "req/{d:0>15}", .{intent.env.seed}) catch unreachable;
+    wb.put(rkey, &scratch.record);
+}
+
+const RoveScratch = struct {
+    ckey: [16]u8 = undefined,
+    cval: [20]u8 = undefined,
+    rkey: [24]u8 = undefined,
+    record: [VAL_SIZE]u8 = [_]u8{0x42} ** VAL_SIZE,
+};
+
+fn sealAndCommit(t: *kvexp.Txn, wb: *const WriteBuffer) !void {
+    var i: usize = 0;
+    while (i < wb.len) : (i += 1) try t.put(wb.e[i].key, wb.e[i].val);
+    try t.commit();
+}
+
+// execute → seal → bless, one intent per txn. Directly comparable to
+// benchPutCommit (same scale, same 1-tenant setup) — the delta is
+// exactly the handler indirection + the read, i.e. the cost of the
+// rove API shape vs a raw blind put.
+fn benchIntentSerial(allocator: std.mem.Allocator) !Sample {
+    const m = try freshManifest(allocator);
+    defer destroyManifest(allocator, m);
+    try m.createStore(1);
+    try m.flush();
+    var lease = try m.acquire(1);
+    defer lease.release();
+
+    const ops: usize = 100_000;
+    const latencies = try allocator.alloc(u64, ops);
+    var scratch: RoveScratch = .{};
+
+    var timer = try std.time.Timer.start();
+    const start = timer.read();
+    var i: usize = 0;
+    while (i < ops) : (i += 1) {
+        const intent: Intent = .{ .req = "", .env = .{ .seed = i } };
+        const op_start = timer.read();
+        const t = try lease.beginTxn();
+        var wb: WriteBuffer = .{};
+        try roveHandler(allocator, t, intent, &wb, &scratch);
+        try sealAndCommit(t, &wb);
+        latencies[i] = timer.read() - op_start;
+    }
+    const total = timer.read() - start;
+    std.mem.sort(u64, latencies, {}, std.sort.asc(u64));
+    return .{
+        .name = "intent+seal (rove shape: get->wb->commit)",
+        .ops = ops,
+        .total_ns = total,
+        .latencies_ns = latencies,
+    };
+}
+
+// Same, plus the determinism oracle: run the handler twice against the
+// same (uncommitted) read-state and assert byte-identical WriteBuffers
+// before sealing one. This is the doc's divergence tripwire used as a
+// test from day one; the scenario measures its cost.
+fn benchIntentDetCheck(allocator: std.mem.Allocator) !Sample {
+    const m = try freshManifest(allocator);
+    defer destroyManifest(allocator, m);
+    try m.createStore(1);
+    try m.flush();
+    var lease = try m.acquire(1);
+    defer lease.release();
+
+    const ops: usize = 100_000;
+    const latencies = try allocator.alloc(u64, ops);
+    var scr_a: RoveScratch = .{};
+    var scr_b: RoveScratch = .{};
+
+    var timer = try std.time.Timer.start();
+    const start = timer.read();
+    var i: usize = 0;
+    while (i < ops) : (i += 1) {
+        const intent: Intent = .{ .req = "", .env = .{ .seed = i } };
+        const op_start = timer.read();
+        const t = try lease.beginTxn();
+        var wb_a: WriteBuffer = .{};
+        var wb_b: WriteBuffer = .{};
+        try roveHandler(allocator, t, intent, &wb_a, &scr_a);
+        try roveHandler(allocator, t, intent, &wb_b, &scr_b);
+        if (!WriteBuffer.eql(&wb_a, &wb_b)) {
+            std.debug.print("DETERMINISM VIOLATION at intent {d}\n", .{i});
+            return error.NonDeterministic;
+        }
+        try sealAndCommit(t, &wb_a);
+        latencies[i] = timer.read() - op_start;
+    }
+    const total = timer.read() - start;
+    std.mem.sort(u64, latencies, {}, std.sort.asc(u64));
+    return .{
+        .name = "intent+det-check (run-twice + assert eq)",
+        .ops = ops,
+        .total_ns = total,
+        .latencies_ns = latencies,
+    };
+}
+
 fn benchGetOverlay(allocator: std.mem.Allocator) !Sample {
     const m = try freshManifest(allocator);
     defer destroyManifest(allocator, m);
@@ -188,7 +345,7 @@ fn benchGetOverlay(allocator: std.mem.Allocator) !Sample {
     {
         var lease = try m.acquire(1);
         defer lease.release();
-        var t = try lease.beginTxn();
+        const t = try lease.beginTxn();
         var key_buf: [KEY_LEN]u8 = undefined;
         const value = [_]u8{42} ** VAL_SIZE;
         var k: usize = 0;
@@ -236,7 +393,7 @@ fn benchGetLmdb(allocator: std.mem.Allocator) !Sample {
     {
         var lease = try m.acquire(1);
         defer lease.release();
-        var t = try lease.beginTxn();
+        const t = try lease.beginTxn();
         var key_buf: [KEY_LEN]u8 = undefined;
         const value = [_]u8{42} ** VAL_SIZE;
         var k: usize = 0;
@@ -349,7 +506,7 @@ fn putWorkerInner(ctx: *WorkerCtx) !void {
     while (i < ctx.ops) : (i += 1) {
         const key = writeKey(&key_buf, i);
         const op_start = timer.read();
-        var t = try lease.beginTxn();
+        const t = try lease.beginTxn();
         try t.put(key, &value);
         try t.commit();
         ctx.latencies[i] = timer.read() - op_start;
@@ -519,7 +676,7 @@ fn benchReadContended(
     {
         var lease = try m.acquire(READ_TENANT);
         defer lease.release();
-        var t = try lease.beginTxn();
+        const t = try lease.beginTxn();
         var key_buf: [KEY_LEN]u8 = undefined;
         const value = [_]u8{42} ** VAL_SIZE;
         var k: usize = 0;
@@ -577,6 +734,10 @@ pub fn main() !void {
     samples[count] = try benchPutCommit(allocator);
     count += 1;
     samples[count] = try benchPutBatch(allocator);
+    count += 1;
+    samples[count] = try benchIntentSerial(allocator);
+    count += 1;
+    samples[count] = try benchIntentDetCheck(allocator);
     count += 1;
     samples[count] = try benchGetOverlay(allocator);
     count += 1;
