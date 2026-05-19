@@ -437,6 +437,39 @@ recon run to discover them is itself re-execution and collapses B toward C.
 Excluding B is a conscious scoping decision recorded here, not an accident of
 API shape.
 
+## Related work / prior art
+
+Headline: **every load-bearing piece has strong prior art — reassuring, not
+deflating.** No part of this is conceptually unsound; the risk is integration
+and the two `[SPIKE]`s. Novelty is the *combination* + one simplification.
+
+| component | prior art | takeaway |
+|---|---|---|
+| intent-log + deterministic replica recompute (risky core) | Calvin (2012), Aria (VLDB'20), VoltDB/H-Store command logging, Fauna | not invented here — standing on Calvin/Aria. Calvin already strips system-time/RNG before logging; steal that discipline into `Envelope`. |
+| deterministic OCC, execute→resolve→**re-execute** | Aria + Aria-Fallback, Bohm, Caracal, Lotus (VLDB'22, single-threaded multi-partition), Detock ('23), **Morty (EuroSys'23)** | Morty already does re-execution-as-first-class via continuations for dynamic-control-flow txns — closest to our resolve-soundness point. |
+| speculative rounds + deferred reply + rollback-on-divergence | **Eve (OSDI'12)** execute-verify; Rex (EuroSys'14) execute-agree-follow | our `speculated→proposed→committed\|diverged` ≈ Eve's execute-verify; the deferred step-1.5 rollback path is what Eve worked out. |
+| simulator / hermetic replay / counterfactual | **Eidetic/Arnold (OSDI'14)**; **R³ (VLDB'23)** record-replay-retroaction for DB-backed apps (DBOS/Apiary) | R³ is closest *in intent* but is an **interceptor over an existing DB**. Ours is *intrinsic*: the tape is a free byproduct of the determinism replication already requires — no interceptor, counterfactual = same engine forked at a keyframe. This is the defensible novelty; position against R³ explicitly. |
+| determinism harness / DST | FoundationDB simulation, **TigerBeetle VOPR**, Antithesis, WarpStream | don't reinvent — copy the playbook (virtual clock, seeded RNG, single-threaded core, seed-based replay). |
+| effect boundary (Elm/outbox, launder results back as intents) | Calvin/Rex "external reads → recorded inputs"; saga/outbox; event-sourcing/CQRS | good synthesis, not research — claim modestly. |
+| delta-layer overlay (snapshot = cursor) | LSM + MVCC + copy-on-write persistent structures | standard pieces; only the *unification* into four verbs is the sliver. |
+| multi-tenant, no cross-tenant txns | the field exists to solve cross-shard txns (Calvin→SLOG→Detock) | **the genuine angle**: dropping cross-tenant txns makes deterministic sequencing trivial and the tape natural. The literature pursues generality; we deliberately don't. |
+
+Closest production system in spirit: **TigerBeetle** (deterministic,
+VSR-replicated, single-threaded, LSM state machine) — a working existence proof
+of most of step-1's engineering.
+
+**Read before coding (exactly three):** Eve (speculation/rollback), Morty
+(re-execution in resolve), TigerBeetle engineering (harness/DST). R³ + Eidetic
+are the prior art to position the simulator feature against in any writeup.
+
+Pointers: [Aria](https://pages.cs.wisc.edu/~yxy/pubs/aria.pdf) ·
+[Calvin](https://www.mydistributed.systems/2020/08/calvin.html) ·
+[Lotus](https://www.vldb.org/pvldb/vol15/p2939-zhou.pdf) ·
+[Eidetic/Arnold](https://www.usenix.org/system/files/conference/osdi14/osdi14-paper-devecsery.pdf) ·
+[R³](https://www.vldb.org/pvldb/vol16/p3085-li.pdf) ·
+[DST overview](https://antithesis.com/docs/resources/deterministic_simulation_testing/) ·
+[TigerBeetle](https://www.infoq.com/presentations/tigerbeetle/)
+
 ## Honest costs / open seams
 
 - **N× follower compute.** Intent-logging makes every replica re-execute every
