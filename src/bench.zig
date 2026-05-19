@@ -728,7 +728,7 @@ fn occContentionSweep(allocator: std.mem.Allocator) !void {
     const N: usize = 16;
     const WORK_NS: u64 = 100_000; // 100µs CPU/handler
     const ks = [_]usize{ 1, 4, 8, 16 };
-    const ts = [_]usize{ 1, 2, 4, 8 };
+    const ts = [_]usize{ 1, 2, 4, 8, 16 };
     const cpus = std.Thread.getCpuCount() catch 0;
 
     std.debug.print(
@@ -769,7 +769,7 @@ fn occFallbackCompare(allocator: std.mem.Allocator) !void {
     // 100µs/item handler. N=32: enough to show the N²/2K work blow-up.
     const N: usize = 32;
     const WORK_NS: u64 = 100_000; // 100µs CPU/handler
-    const T: usize = 8;
+    const T: usize = 16;
     const ARIA_THRESHOLD: f64 = 0.9;
     const ks = [_]usize{ 1, 4, 8, 16, 32 };
 
