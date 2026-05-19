@@ -799,3 +799,43 @@ Scope: the `Committed` map stands in for the blessed layer stack (SPIKE 2
 showed it exists). The demo isolates the OCC algorithm + insertion point and
 the soundness/termination math; it does **not** exercise the real delta-layer
 snapshot-as-cursor, raft, or speculative rounds (step-2, separately scoped).
+
+## Aria-faithful fallback trigger (deterministic per-round gate)
+
+`src/bench.zig` `occFallbackCompare` / `drainParallel(fb_threshold)`.
+Corroborates the OCC-families "C" claim (Aria-Fallback) with a runnable,
+faithful trigger rather than the earlier "fall back after first abort"
+simplification.
+
+Mechanism (faithful): every round, `abort_frac = aborted / round_size`
+gates the deterministic-lock fallback (`abort_frac >= fb_threshold`).
+`abort_frac` is a pure function of the reservation outcome → **identical
+on every replica**, so the gate decision is itself replica-deterministic
+— load-bearing: a wall-clock/timing trigger would break the
+active-replication property the whole design rests on. The fallback
+serializes the conflicting subset in **tid order** (not 2PL's wall-clock
+order), executed once each. `fb_threshold` spans the regimes: 1.0 = never
+(pure re-exec, since the smallest tid always commits so frac<1), 0.0 =
+always, between = Aria adaptivity.
+
+Result (N=128, 8t, 20µs, gate=0.9) — one untuned gate auto-picks the
+better strategy per contention level with no workload hint:
+
+| K | reexec | always-fb | Aria-gated | gate chose |
+|---|---|---|---|---|
+| 1 | 27.6ms / 8256 | 3.1ms / 255 | **3.1ms / 255** | fallback (9× win) |
+| 4 | 6.9ms / 2112 | 3.0ms / 252 | **3.1ms / 252** | fallback (2.3×) |
+| 16 | 1.94ms / 576 | 2.81ms / 240 | **2.03ms / 576** | stay optimistic |
+| 64 | 0.72ms / 192 | 1.83ms / 192 | **0.70ms / 192** | stay optimistic |
+| 128 | 0.52ms / 128 | 0.51ms | 0.51ms | no conflict |
+
+At K=16 the gate runs 8 optimistic rounds and never trips (per-round
+frac ≈0.85 < 0.9) — it visibly *decides not to* fall back, avoiding the
+~40% regression always-fallback incurs there. All serializable
+(`sum==N` asserted, ReleaseFast-safe).
+
+Caveat: 0.9 is workload-tuned (work size / threads / conflict shape).
+The **faithful, portable** part is the deterministic per-round gate; the
+**constant is empirical**, exactly as the Aria paper states. A
+production system would adapt the threshold off a deterministic signal
+so it stays replica-safe.
