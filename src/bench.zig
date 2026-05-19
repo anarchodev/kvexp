@@ -507,6 +507,15 @@ fn occDrainDemo(allocator: std.mem.Allocator) !void {
 // CPU-bound handler (parallel speedup capped by cores — the honest
 // measurement). A sleep would model an I/O-bound handler and scale
 // regardless of cores; swap `spin` for `std.Thread.sleep` to see that.
+//
+// Threads are a **persistent pool** spawned once per (K,T) config (not
+// per round) with a round barrier — so speedup reflects the algorithm,
+// not thread-spawn tax. Resolution is the real Aria mechanism: a
+// **lock-free per-shard write-reservation** (atomic-min of tid) stamped
+// during the parallel execute, then each thread decides its own fate in
+// parallel by reading it. There is NO serial resolve pass; only the
+// seal (apply survivors) is serial, and it is O(round).
+//
 // Still the in-memory model (Committed stands in for the blessed layer
 // stack) — this visualizes the doc's contention/parallelism shape, not
 // the real substrate.
@@ -517,20 +526,76 @@ fn spin(ns: u64) void {
     while (t.read() < ns) {} // timer.read() has side effects → not elided
 }
 
-const SweepWorker = struct {
-    bag: []const OccIntent,
-    outs: []OccOut,
-    frozen: *const Committed, // concurrent const reads (no mutation in execute)
-    work_ns: u64,
-    lo: usize,
-    hi: usize,
+// Reusable N-way barrier (coordinator + workers all participate).
+const Barrier = struct {
+    m: std.Thread.Mutex = .{},
+    c: std.Thread.Condition = .{},
+    target: usize,
+    count: usize = 0,
+    gen: usize = 0,
+    fn wait(self: *Barrier) void {
+        self.m.lock();
+        const g = self.gen;
+        self.count += 1;
+        if (self.count == self.target) {
+            self.count = 0;
+            self.gen +%= 1;
+            self.c.broadcast();
+            self.m.unlock();
+        } else {
+            while (g == self.gen) self.c.wait(&self.m);
+            self.m.unlock();
+        }
+    }
 };
 
-fn sweepWorker(w: *SweepWorker) void {
-    var i = w.lo;
-    while (i < w.hi) : (i += 1) {
-        w.outs[i] = occExecute(w.frozen, w.bag[i]);
-        spin(w.work_ns);
+// Persistent pool shared state. Coordinator sets the per-round slices
+// before B1; the barrier's mutex publishes them to workers.
+const Pool = struct {
+    bar: Barrier,
+    stop: bool = false,
+    bag: []const OccIntent = &.{},
+    outs: []OccOut = &.{},
+    commit: []bool = &.{},
+    wres: []u64 = &.{}, // per-shard write-reservation (min tid). THE shared CC state.
+    k: usize = 1,
+    work_ns: u64 = 0,
+    nthreads: usize = 1,
+    frozen: *const Committed = undefined,
+};
+
+// A worker lives for the whole drain (spawned once, not per round).
+// Per round, 3 phases separated by barriers — NO serial resolve pass:
+//   execute+reserve → [B2] → decide (parallel, independent) → [B3]
+// Resolution is lock-free: each thread atomic-min-stamps its tid into
+// wres[shard] during execute; in decide it commits iff it *is* the min
+// (== Aria WAW: smallest tid writing a key wins). Single-key RMW here
+// so write-reservation alone suffices; a general handler also needs a
+// read-reservation table for the RAW∧WAR clause.
+fn poolWorker(p: *Pool, idx: usize) void {
+    while (true) {
+        p.bar.wait(); // B1
+        if (p.stop) return;
+        const len = p.bag.len;
+        const chunk = (len + p.nthreads - 1) / p.nthreads;
+        const lo = idx * chunk;
+        const hi = if (lo >= len) lo else @min(lo + chunk, len);
+
+        var i = lo;
+        while (i < hi) : (i += 1) {
+            p.outs[i] = occExecute(p.frozen, p.bag[i]); // concurrent const reads
+            spin(p.work_ns);
+            const shard = p.bag[i].tid % p.k;
+            _ = @atomicRmw(u64, &p.wres[shard], .Min, p.bag[i].tid, .monotonic);
+        }
+        p.bar.wait(); // B2 — all reservations stamped
+
+        i = lo;
+        while (i < hi) : (i += 1) {
+            const shard = p.bag[i].tid % p.k;
+            p.commit[i] = (@atomicLoad(u64, &p.wres[shard], .monotonic) == p.bag[i].tid);
+        }
+        p.bar.wait(); // B3 — all decisions done; coordinator seals
     }
 }
 
@@ -546,26 +611,34 @@ fn drainParallel(
     var c: Committed = .empty;
     defer c.deinit(allocator);
 
-    // Stable key storage for the whole drain (aborted intents re-enter).
     const keys = try allocator.alloc([8]u8, n);
     defer allocator.free(keys);
     var bag: std.ArrayListUnmanaged(OccIntent) = .empty;
     defer bag.deinit(allocator);
+    var nextbag: std.ArrayListUnmanaged(OccIntent) = .empty;
+    defer nextbag.deinit(allocator);
     for (0..n) |i| {
         const key = std.fmt.bufPrint(&keys[i], "c{d}", .{i % k}) catch unreachable;
         try bag.append(allocator, .{ .tid = i, .key = key });
     }
 
-    var survivors: std.ArrayListUnmanaged(usize) = .empty;
-    defer survivors.deinit(allocator);
-    var aborted: std.ArrayListUnmanaged(OccIntent) = .empty;
-    defer aborted.deinit(allocator);
+    const wres = try allocator.alloc(u64, k);
+    defer allocator.free(wres);
+
+    var pool = Pool{
+        .bar = .{ .target = threads + 1 },
+        .frozen = &c,
+        .k = k,
+        .work_ns = work_ns,
+        .nthreads = threads,
+        .wres = wres,
+    };
+    const th = try allocator.alloc(std.Thread, threads);
+    defer allocator.free(th);
+    for (0..threads) |t| th[t] = try std.Thread.spawn(.{}, poolWorker, .{ &pool, t });
 
     var rounds: usize = 0;
     var execs: usize = 0;
-    var th: [8]std.Thread = undefined;
-    var ctx: [8]SweepWorker = undefined;
-
     var timer = try std.time.Timer.start();
     const start = timer.read();
     while (bag.items.len > 0) {
@@ -573,36 +646,32 @@ fn drainParallel(
         execs += bag.items.len;
         const outs = try allocator.alloc(OccOut, bag.items.len);
         defer allocator.free(outs);
+        const commit = try allocator.alloc(bool, bag.items.len);
+        defer allocator.free(commit);
+        for (0..k) |j| wres[j] = std.math.maxInt(u64);
 
-        const nt = @min(threads, bag.items.len);
-        const chunk = (bag.items.len + nt - 1) / nt;
-        var spawned: usize = 0;
-        var ti: usize = 0;
-        while (ti < nt) : (ti += 1) {
-            const lo = ti * chunk;
-            if (lo >= bag.items.len) break;
-            const hi = @min(lo + chunk, bag.items.len);
-            ctx[ti] = .{
-                .bag = bag.items,
-                .outs = outs,
-                .frozen = &c,
-                .work_ns = work_ns,
-                .lo = lo,
-                .hi = hi,
-            };
-            th[ti] = try std.Thread.spawn(.{}, sweepWorker, .{&ctx[ti]});
-            spawned += 1;
+        pool.bag = bag.items;
+        pool.outs = outs;
+        pool.commit = commit;
+        pool.bar.wait(); // B1 release
+        pool.bar.wait(); // B2
+        pool.bar.wait(); // B3
+
+        // seal: apply survivors (serial, O(round) — only the apply, the
+        // resolve already happened in parallel above).
+        nextbag.clearRetainingCapacity();
+        for (bag.items, 0..) |it, i| {
+            if (commit[i])
+                c.put(allocator, outs[i].key, outs[i].new_val) catch @panic("OOM")
+            else
+                try nextbag.append(allocator, it);
         }
-        for (0..spawned) |j| th[j].join();
-
-        // ── resolve (serial, caller policy) → seal survivors ──
-        resolve(bag.items, &survivors, &aborted, allocator);
-        for (survivors.items) |idx|
-            c.put(allocator, outs[idx].key, outs[idx].new_val) catch @panic("OOM");
-
         bag.clearRetainingCapacity();
-        try bag.appendSlice(allocator, aborted.items);
+        try bag.appendSlice(allocator, nextbag.items);
     }
+    pool.stop = true;
+    pool.bar.wait(); // final B1: workers wake, see stop, return
+    for (0..threads) |t| th[t].join();
     return .{ .wall_ns = timer.read() - start, .rounds = rounds, .execs = execs };
 }
 
