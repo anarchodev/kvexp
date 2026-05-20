@@ -19,8 +19,8 @@ const IoUring = linux.IoUring;
 const REQ_SIZE: usize = 16;
 const RESP_SIZE: usize = 16;
 const RING_ENTRIES: u16 = 1024;
-const NUM_CLIENT_THREADS: usize = 8;
-const CONNS_PER_THREAD: usize = 64;
+const NUM_CLIENT_THREADS: usize = 64;
+const CONNS_PER_THREAD: usize = 4;
 const DURATION_NS: u64 = 3 * std.time.ns_per_s;
 
 const Op = enum(u32) { accept, recv, send };
@@ -59,10 +59,14 @@ fn make_listen() !struct { fd: i32, port: u16 } {
 }
 
 fn server_worker(listen_fd: i32, counter: *std.atomic.Value(u64), stop: *std.atomic.Value(bool)) !void {
-    // No SQPOLL initially — keeps it simple. The submit_and_wait calls
-    // serve as the natural batch points. SQPOLL can be added once we
-    // know the baseline.
-    var ring = try IoUring.init(RING_ENTRIES, 0);
+    // SQPOLL: kernel polls the SQ ring; submit() is just a memory write,
+    // no io_uring_enter syscall on the hot path. Kernel thread costs one
+    // core when active. sq_thread_idle = 100ms so it sleeps quickly when
+    // we're idle.
+    var params: linux.io_uring_params = std.mem.zeroes(linux.io_uring_params);
+    params.flags = linux.IORING_SETUP_SQPOLL;
+    params.sq_thread_idle = 100;
+    var ring = try IoUring.init_params(RING_ENTRIES, &params);
     defer ring.deinit();
 
     var conns = std.AutoHashMap(i32, ConnState).init(std.heap.c_allocator);
@@ -73,7 +77,7 @@ fn server_worker(listen_fd: i32, counter: *std.atomic.Value(u64), stop: *std.ato
 
     {
         const sqe = try ring.get_sqe();
-        sqe.prep_accept(listen_fd, &accept_addr, &accept_len, 0);
+        sqe.prep_multishot_accept(listen_fd, &accept_addr, &accept_len, 0);
         sqe.user_data = ud(.accept, listen_fd);
     }
     _ = try ring.submit();
@@ -99,10 +103,12 @@ fn server_worker(listen_fd: i32, counter: *std.atomic.Value(u64), stop: *std.ato
                         sqe.prep_recv(new_fd, &c.rx, 0);
                         sqe.user_data = ud(.recv, new_fd);
                     }
-                    // Re-submit the accept.
-                    const acc_sqe = try ring.get_sqe();
-                    acc_sqe.prep_accept(listen_fd, &accept_addr, &accept_len, 0);
-                    acc_sqe.user_data = ud(.accept, listen_fd);
+                    // Multi-shot accept: re-submit only if F_MORE absent (ended).
+                    if (cqe.flags & linux.IORING_CQE_F_MORE == 0) {
+                        const acc_sqe = try ring.get_sqe();
+                        acc_sqe.prep_multishot_accept(listen_fd, &accept_addr, &accept_len, 0);
+                        acc_sqe.user_data = ud(.accept, listen_fd);
+                    }
                 },
                 .recv => {
                     if (cqe.res <= 0) {
