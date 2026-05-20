@@ -1013,3 +1013,139 @@ pathology to the cheapest possible serial execution. That property — *invisibl
 overhead on the happy path, bounded cost in the worst case* — is what makes
 the design suitable as a production substrate rather than just a research
 artifact.
+
+## Threading model: intra-drain vs cross-drain, and the signaling test
+
+The bench measured *intra-drain* parallelism (one tenant's bag drained across W
+workers — the spin barrier + reservation table + fallback machinery). It did
+*not* exercise *cross-drain* parallelism, where many tenants' drains run
+concurrently across workers. The production workload spends almost all its time
+in the latter regime; the OCC machinery is invoked only when a single hot tenant
+is `split`. So the *workers themselves* are the engine's primary concurrency
+unit, and the OCC pool is just "those workers, mobilized briefly for a split."
+
+### The unified worker model
+
+```
+Engine
+├── N workers (== ncpus, persistent)
+│
+├── Each worker:
+│   ├── its own io_uring (kernel distributes connections via SO_REUSEPORT)
+│   ├── an MPSC inbound queue (other rings push tenant-routed requests here)
+│   └── an SPSC outbound queue per other worker (responses route back)
+│
+├── Steady state: each worker reads its ring → routes requests by
+│   home_worker(tenant) = hash(tenant_id) % N → home worker drains its queue,
+│   running each tenant's compound serially → responses pushed back to origin
+│   ring's outbound. **Compound per tenant uses one worker end-to-end; no
+│   barrier, no reservation table, nothing concurrent.** Cross-tenant
+│   parallelism = N independent worker streams.
+│
+└── Hot-tenant split: the leader's bag-builder logs a split intent; at apply,
+    all N workers participate in the OCC drain (the bench's machinery). The
+    workers ARE the Aria pool; no separate pool needed.
+```
+
+Determinism is preserved structurally: the compound-vs-split decision is in the
+logged bag (leader-side bag-formation policy), so every replica makes the
+identical decision; hot-detection on the leader can be heuristic without
+breaking the SM.
+
+### Signaling: how workers know "this tick is a split"
+
+The bench measured three options for mode-switching between compound and split:
+
+- **Scheme A (per-iter barrier + flag):** workers sync at every iteration,
+  check a global flag, fan into split if set.
+- **Scheme B-FIFO (in-band marker, queued to back):** split-marker pushed to
+  the back of each worker's queue; workers see it after draining ahead-of-it
+  items.
+- **Scheme B-Priority (in-band marker, queued to front):** split-marker
+  pushed to the *front* of each worker's queue; workers see it right after
+  their currently-in-flight compound.
+
+Results (N=16 workers, mutex+condvar MPSC queue):
+
+```
+steady-state (per-iter overhead, no splits):
+  work= 10µs K=500   ideal=  5.00ms  A=3506ms (700×!)  B= 23.86ms (4.8×)
+  work=100µs K=100   ideal= 10.00ms  A= 875ms ( 88×)   B= 46.93ms (4.7×)
+  work=  1ms K= 30   ideal= 30.00ms  A= 318ms ( 11×)   B=132.86ms (4.4×)
+
+mobilization (worst-worker time from inject → sense, 100µs work):
+  A          4.5 ms
+  B-FIFO    147   ms
+  B-Priority 3   ms
+```
+
+Two unexpected findings, both useful:
+
+1. **Scheme A is catastrophic.** I'd predicted ~1% overhead at 1ms work; the
+   reality is **11× overhead at 1ms and 700× at 10µs.** Mechanism: per-iteration
+   sync turns *worker-variance tail latency* into wall time on *every*
+   iteration. The clean spin-barrier the OCC bench used is only fast because
+   rounds are rare (one per drain, not per intent); per-intent sync is a
+   different animal.
+2. **Scheme B's overhead is variance, not sync.** B has 4-5× overhead too, but
+   it's a *constant factor*, not work-scale-dependent — it's `max(worker_time) /
+   ideal`, the slowest-of-16-workers tail. With B's lack of per-iter sync that
+   variance amortizes into a constant factor; A's per-iter sync makes it
+   compound. **B's variance is bounded; A's compounds.**
+
+Mobilization: **B-Priority wins both axes** — its 3ms beats A's 4.5ms (bounded
+by one in-flight compound rather than one barrier crossing under variance
+amplification), and is 50× better than B-FIFO's 147ms (no queue-drain wait).
+
+### Decision: B-Priority signaling
+
+Production threading model uses Scheme B with priority-insert markers:
+
+- **Steady state:** workers loop `{ pop, switch by item-type, execute, route
+  response }`. No per-iteration sync, no global barrier. Cross-tenant
+  parallelism falls out naturally.
+- **Split (rare):** the leader's bag-builder pushes a `split_marker` to the
+  *front* of every worker's queue, with a shared barrier handle. Each worker
+  finishes its currently-in-flight compound (one compound's worth of latency),
+  dequeues the marker, joins the barrier. Once all N arrive, the existing
+  OCC machinery (parallel execute + reservation + cascade + seal) runs.
+- **After split:** workers return to their independent queue-draining loops.
+
+Mobilization latency bound: **at most one in-flight compound per worker**, which
+for typical 1-ms-ish handler latencies is a few milliseconds. Other tenants pay
+that bounded jitter when a split happens; in exchange the steady-state path is
+free of any cross-worker synchronization.
+
+### Honest caveats on the absolute numbers
+
+The bench's overhead numbers (4-5× for B steady-state) are larger than my
+back-of-envelope predicted (≈ 0% sync cost). Three reasons surfaced:
+
+1. **Worker variance dominates** at the bench's load (16 fully-active threads
+   on a 32-vCPU box with concurrent shell sessions). `max / mean` ≈ 4 for the
+   slowest worker's finish time. Real production with CPU pinning, isolcpus,
+   and RT priorities would compress this considerably.
+2. **The mutex+condvar MPSC queue has measurable per-pop overhead.** A
+   lock-free ring with `head`/`tail` atomics + per-slot ready flags + a separate
+   priority slot would likely cut B's overhead, though the *qualitative*
+   ordering (B-Priority < A < B-FIFO) is unchanged. Worth measuring; doesn't
+   change the design conclusion.
+3. **The QUALITATIVE story is the headline.** A's per-iter sync is
+   structurally bad on multi-core hardware with realistic OS jitter; B-Priority
+   structurally avoids it. The factor of "how bad" varies by host, but the
+   *ordering* doesn't.
+
+### What's measured vs. not (honest scope)
+
+- **Intra-drain parallelism (one tenant, all workers cooperating on a split):**
+  measured up to 15.72× on 16 cores at 1ms work, K=N (no conflict). The OCC
+  spin barrier + reservation table substrate is validated.
+- **Cross-drain parallelism (many tenants, one worker each, concurrent):** the
+  signaling-scheme bench measures the *coordination overhead* but not the
+  full cross-tenant routing (MPSC inbound + SPSC outbound + io_uring read/write
+  loops). That integration is engineering on top; the substrate properties
+  needed (lock-free queue, single-iteration variance amortization) are now
+  empirically supported.
+- **Production at scale (300k tps, 10k tenants):** not measured. The numbers
+  here scale plausibly, but the integration with real io_uring + HTTP parse +
+  raft + LMDB has its own bottlenecks not captured by the substrate bench.
