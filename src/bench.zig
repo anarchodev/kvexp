@@ -846,6 +846,77 @@ fn multiTenantCompoundCompare(allocator: std.mem.Allocator) !void {
     );
 }
 
+// Hot single tenant: when does splitting H handlers across N parallel
+// intents beat keeping them compound (serial within tenant)? Two dials:
+//   H = handlers in this tenant's tick
+//   K_intra = distinct intra-tenant shards the handlers spread across
+// Compound: 1 intent h=H, always 1 worker → wall ≈ H × work.
+// Split: H intents h=1. If K_intra ≥ W, parallel across W workers,
+// rounds = ⌈H/K_intra⌉, wall ≈ rounds × work. If K_intra = 1 (no
+// diversity), every intent collides on one shard → N rounds of
+// intra-tenant abort storm, strictly worse than compound (same serial
+// floor + abort tax).
+fn hotTenantSplitSweep(allocator: std.mem.Allocator) !void {
+    const W: usize = 16;
+    const WORK_NS: u64 = 1_000_000; // 1ms CPU/handler
+    const hs = [_]usize{ 1, 4, 16, 64 };
+
+    std.debug.print(
+        "\nhot tenant: when does splitting beat compound?  (W={d}, work={d}µs)\n" ++
+            "  compound  = 1 intent h=H (serial on 1 worker, all 16 idle)\n" ++
+            "  split-good = H intents h=1 across K_intra=W shards (parallel)\n" ++
+            "  split-bad  = H intents h=1 all on one shard (collision storm)\n" ++
+            "==============================================================\n",
+        .{ W, WORK_NS / 1000 },
+    );
+
+    // Stable per-shard key storage for split-good (K_intra = W).
+    var sg_bufs: [16][8]u8 = undefined;
+    var sg_slices: [16][]const u8 = undefined;
+    for (0..W) |i| sg_slices[i] = std.fmt.bufPrint(&sg_bufs[i], "g{d}", .{i}) catch unreachable;
+
+    for (hs) |h| {
+        // compound: 1 intent, h = H, shard 0
+        var cbag: std.ArrayListUnmanaged(OccIntent) = .empty;
+        defer cbag.deinit(allocator);
+        try cbag.append(allocator, .{ .tid = 0, .key = "ctr", .shard = 0, .h = h });
+
+        // split-good: h intents h=1, shard = i % W
+        var sgbag: std.ArrayListUnmanaged(OccIntent) = .empty;
+        defer sgbag.deinit(allocator);
+        for (0..h) |i| try sgbag.append(allocator, .{
+            .tid = i,
+            .key = sg_slices[i % W],
+            .shard = i % W,
+            .h = 1,
+        });
+
+        // split-bad: h intents h=1, all shard 0 (no diversity)
+        var sbbag: std.ArrayListUnmanaged(OccIntent) = .empty;
+        defer sbbag.deinit(allocator);
+        for (0..h) |i| try sbbag.append(allocator, .{
+            .tid = i,
+            .key = "bad",
+            .shard = 0,
+            .h = 1,
+        });
+
+        const cp = try runDrainBag(allocator, cbag.items, 1, W, WORK_NS, 1.0);
+        const sg = try runDrainBag(allocator, sgbag.items, W, W, WORK_NS, 1.0);
+        const sb = try runDrainBag(allocator, sbbag.items, 1, W, WORK_NS, 1.0);
+
+        const cms = @as(f64, @floatFromInt(cp.wall_ns)) / 1e6;
+        const sgms = @as(f64, @floatFromInt(sg.wall_ns)) / 1e6;
+        const sbms = @as(f64, @floatFromInt(sb.wall_ns)) / 1e6;
+        const win = cms / sgms;
+        std.debug.print(
+            "  H={d:>3}  compound {d:>7.2}ms (r=1)  split-good {d:>6.2}ms (r={d:>2}, ex={d:>3}, {d:>4.1}× win)  " ++
+                "split-bad {d:>7.2}ms (r={d:>2}, ex={d:>5})\n",
+            .{ h, cms, sgms, sg.rounds, sg.execs, win, sbms, sb.rounds, sb.execs },
+        );
+    }
+}
+
 fn occContentionSweep(allocator: std.mem.Allocator) !void {
     // 1ms/item handler, N=64: enough width for 16t early rounds, K=1 1t
     // stays around 2s (N²/2K × 1ms) so the bench is profilable in ~10s.
@@ -1354,6 +1425,7 @@ pub fn main() !void {
     try occContentionSweep(allocator);
     try occFallbackCompare(allocator);
     try multiTenantCompoundCompare(allocator);
+    try hotTenantSplitSweep(allocator);
 
     std.debug.print(
         "\ncontended single-tenant reads (rove kvdirect shape, 200 gets/req)\n" ++
