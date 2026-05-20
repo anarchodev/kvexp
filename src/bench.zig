@@ -642,8 +642,17 @@ const DrainResult = struct { wall_ns: u64, rounds: usize, execs: usize };
 // back only when a round is too conflict-heavy. The *mechanism* (a
 // deterministic per-round abort-rate gate) is faithful; the *value* is
 // empirical/workload-tuned, exactly as the Aria paper states.
+// tid encoding for chain-aware bags: tid = chain_id * CHAIN_STRIDE + pos.
+// Smaller chain_id wins WAW (chain order); within a chain smaller pos
+// wins (in-order commit). 1024 is plenty of room for handlers/chain.
+const CHAIN_STRIDE: usize = 1024;
+
 // Runs the parallel drain over a pre-built bag. Extracted so multi-tenant
 // (compound vs split) bags share the same pool + reservation machinery.
+// `cascade_chain`: if true, after the parallel decide phase do a serial
+// in-tid-order pass that aborts any handler whose immediate
+// chain-predecessor aborted (CHAIN_STRIDE-based chain id). Required for
+// prefix-peel semantics on bags with composite tids.
 fn runDrainBag(
     allocator: std.mem.Allocator,
     initial_bag: []const OccIntent,
@@ -651,6 +660,7 @@ fn runDrainBag(
     threads: usize,
     work_ns: u64,
     fb_threshold: f64,
+    cascade_chain: bool,
 ) !DrainResult {
     var c: Committed = .empty;
     defer c.deinit(allocator);
@@ -702,6 +712,20 @@ fn runDrainBag(
         pool.bar.wait(&coord_sense); // B1 release
         pool.bar.wait(&coord_sense); // B2
         pool.bar.wait(&coord_sense); // B3
+
+        // Prefix-peel cascade: if any handler in a chain aborts, all
+        // later positions in that chain abort too (predecessor's writes
+        // never committed → their reads are invalid). Pure function of
+        // (tid order, decide outcome). One serial pass — O(round).
+        if (cascade_chain) {
+            for (bag.items, 0..) |it, i| {
+                if (i == 0) continue;
+                const prev = bag.items[i - 1];
+                if (prev.tid / CHAIN_STRIDE == it.tid / CHAIN_STRIDE and !commit[i - 1]) {
+                    commit[i] = false;
+                }
+            }
+        }
 
         // seal: apply survivors (serial, O(round) — only the apply, the
         // resolve already happened in parallel above).
@@ -774,7 +798,7 @@ fn drainParallel(
         const key = std.fmt.bufPrint(&keys[i], "c{d}", .{i % k}) catch unreachable;
         try bag.append(allocator, .{ .tid = i, .key = key, .shard = i % k, .h = 1 });
     }
-    return runDrainBag(allocator, bag.items, k, threads, work_ns, fb_threshold);
+    return runDrainBag(allocator, bag.items, k, threads, work_ns, fb_threshold, false);
 }
 
 // Multi-tenant split vs compound — what the user's intuition predicts.
@@ -823,8 +847,8 @@ fn multiTenantCompoundCompare(allocator: std.mem.Allocator) !void {
 
     // fb_threshold = 1.0 (pure parallel-OCC, no fallback) — to show the
     // compound case wins purely on conflict structure, not on Aria's gate.
-    const sp = try runDrainBag(allocator, split_bag.items, T, W, WORK_NS, 1.0);
-    const cp = try runDrainBag(allocator, compound_bag.items, T, W, WORK_NS, 1.0);
+    const sp = try runDrainBag(allocator, split_bag.items, T, W, WORK_NS, 1.0, false);
+    const cp = try runDrainBag(allocator, compound_bag.items, T, W, WORK_NS, 1.0, false);
 
     const total: usize = T * H;
     const sp_rps = @as(f64, @floatFromInt(total)) * 1e9 / @as(f64, @floatFromInt(sp.wall_ns));
@@ -901,9 +925,9 @@ fn hotTenantSplitSweep(allocator: std.mem.Allocator) !void {
             .h = 1,
         });
 
-        const cp = try runDrainBag(allocator, cbag.items, 1, W, WORK_NS, 1.0);
-        const sg = try runDrainBag(allocator, sgbag.items, W, W, WORK_NS, 1.0);
-        const sb = try runDrainBag(allocator, sbbag.items, 1, W, WORK_NS, 1.0);
+        const cp = try runDrainBag(allocator, cbag.items, 1, W, WORK_NS, 1.0, false);
+        const sg = try runDrainBag(allocator, sgbag.items, W, W, WORK_NS, 1.0, false);
+        const sb = try runDrainBag(allocator, sbbag.items, 1, W, WORK_NS, 1.0, false);
 
         const cms = @as(f64, @floatFromInt(cp.wall_ns)) / 1e6;
         const sgms = @as(f64, @floatFromInt(sg.wall_ns)) / 1e6;
@@ -913,6 +937,89 @@ fn hotTenantSplitSweep(allocator: std.mem.Allocator) !void {
             "  H={d:>3}  compound {d:>7.2}ms (r=1)  split-good {d:>6.2}ms (r={d:>2}, ex={d:>3}, {d:>4.1}× win)  " ++
                 "split-bad {d:>7.2}ms (r={d:>2}, ex={d:>5})\n",
             .{ h, cms, sgms, sg.rounds, sg.execs, win, sbms, sb.rounds, sb.execs },
+        );
+    }
+}
+
+// Hot tenant split into N chains: does prefix-peel beat chain-atomic?
+// Workload: N chains × H handlers; cross-chain WAW happens at exactly
+// one configurable position `p` (the conflict shard); all other handlers
+// write per-(chain,position) private shards. Chain-atomic stamps the
+// conflict shard once per chain → on collision the smaller-tid chain
+// wins, others abort the *whole* chain. Prefix-peel uses composite tid
+// (chain·STRIDE + pos), each handler stamps its own shard, and cascade
+// aborts within-chain from the first failure → committed prefix
+// preserved across rounds.
+fn chainAtomicVsPrefixPeel(allocator: std.mem.Allocator) !void {
+    const N: usize = 8; // chains
+    const H: usize = 8; // handlers per chain
+    const W: usize = 16;
+    const WORK_NS: u64 = 1_000_000;
+    const conflict_shard: usize = N * H; // distinct from any (chain,pos) private shard
+    const k_total: usize = N * H + 1;
+
+    // Stable per-(chain,position) private keys; one shared conflict key.
+    const priv_bufs = try allocator.alloc([12]u8, N * H);
+    defer allocator.free(priv_bufs);
+    const priv_slices = try allocator.alloc([]const u8, N * H);
+    defer allocator.free(priv_slices);
+    for (0..N * H) |i| priv_slices[i] = std.fmt.bufPrint(&priv_bufs[i], "p{d}", .{i}) catch unreachable;
+
+    const ConflictAt = struct { name: []const u8, pos: ?usize };
+    const cases = [_]ConflictAt{
+        .{ .name = "no conflict     ", .pos = null },
+        .{ .name = "p=0   (first)   ", .pos = 0 },
+        .{ .name = "p=H/2 (middle)  ", .pos = H / 2 },
+        .{ .name = "p=H-1 (last)    ", .pos = H - 1 },
+    };
+
+    std.debug.print(
+        "\nchain-atomic vs prefix-peel  (N={d} chains, H={d}/chain, W={d}, work={d}µs)\n" ++
+            "  workload: cross-chain WAW only at position p; other handlers write private shards\n" ++
+            "==============================================================\n",
+        .{ N, H, W, WORK_NS / 1000 },
+    );
+
+    for (cases) |cs| {
+        // chain-atomic bag: N compounds, each .h=H, stamping conflict shard (if any).
+        var ca: std.ArrayListUnmanaged(OccIntent) = .empty;
+        defer ca.deinit(allocator);
+        for (0..N) |c| {
+            const sh = if (cs.pos != null) conflict_shard else c; // each chain its own shard when no conflict
+            try ca.append(allocator, .{
+                .tid = c,
+                .key = priv_slices[c * H], // any per-chain key; only sum-total matters
+                .shard = sh,
+                .h = H,
+            });
+        }
+
+        // prefix-peel bag: N*H individual handlers with composite tid.
+        var pp: std.ArrayListUnmanaged(OccIntent) = .empty;
+        defer pp.deinit(allocator);
+        for (0..N) |c| {
+            for (0..H) |pos| {
+                const is_conflict = cs.pos != null and cs.pos.? == pos;
+                const sh = if (is_conflict) conflict_shard else (c * H + pos);
+                const key = if (is_conflict) "HOT" else priv_slices[c * H + pos];
+                try pp.append(allocator, .{
+                    .tid = c * CHAIN_STRIDE + pos,
+                    .key = key,
+                    .shard = sh,
+                    .h = 1,
+                });
+            }
+        }
+
+        const ca_r = try runDrainBag(allocator, ca.items, k_total, W, WORK_NS, 1.0, false);
+        const pp_r = try runDrainBag(allocator, pp.items, k_total, W, WORK_NS, 1.0, true);
+
+        const ca_ms = @as(f64, @floatFromInt(ca_r.wall_ns)) / 1e6;
+        const pp_ms = @as(f64, @floatFromInt(pp_r.wall_ns)) / 1e6;
+        const win = ca_ms / pp_ms;
+        std.debug.print(
+            "  {s}  chain-atomic {d:>7.2}ms (r={d:>2}, ex={d:>4})   prefix-peel {d:>7.2}ms (r={d:>2}, ex={d:>4})   {d:>4.1}× win\n",
+            .{ cs.name, ca_ms, ca_r.rounds, ca_r.execs, pp_ms, pp_r.rounds, pp_r.execs, win },
         );
     }
 }
@@ -1426,6 +1533,7 @@ pub fn main() !void {
     try occFallbackCompare(allocator);
     try multiTenantCompoundCompare(allocator);
     try hotTenantSplitSweep(allocator);
+    try chainAtomicVsPrefixPeel(allocator);
 
     std.debug.print(
         "\ncontended single-tenant reads (rove kvdirect shape, 200 gets/req)\n" ++
