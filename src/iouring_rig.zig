@@ -18,10 +18,15 @@ const IoUring = linux.IoUring;
 
 const REQ_SIZE: usize = 16;
 const RESP_SIZE: usize = 16;
-const RING_ENTRIES: u16 = 1024;
+const RING_ENTRIES: u16 = 2048;
 const NUM_CLIENT_THREADS: usize = 64;
 const CONNS_PER_THREAD: usize = 4;
 const DURATION_NS: u64 = 3 * std.time.ns_per_s;
+
+// Buffer ring config for multi-shot recv.
+const BUF_SIZE: u32 = 64;
+const BUF_COUNT: u16 = 1024;
+const BUF_GROUP_ID: u16 = 1;
 
 const Op = enum(u32) { accept, recv, send };
 
@@ -69,6 +74,17 @@ fn server_worker(listen_fd: i32, counter: *std.atomic.Value(u64), stop: *std.ato
     var ring = try IoUring.init_params(RING_ENTRIES, &params);
     defer ring.deinit();
 
+    // Buffer ring for multi-shot recv. Kernel picks a buffer when data
+    // arrives; we return it via buf_group.put after processing.
+    var buf_group = try IoUring.BufferGroup.init(
+        &ring,
+        std.heap.c_allocator,
+        BUF_GROUP_ID,
+        BUF_SIZE,
+        BUF_COUNT,
+    );
+    defer buf_group.deinit(std.heap.c_allocator);
+
     var conns = std.AutoHashMap(i32, ConnState).init(std.heap.c_allocator);
     defer conns.deinit();
 
@@ -98,12 +114,9 @@ fn server_worker(listen_fd: i32, counter: *std.atomic.Value(u64), stop: *std.ato
                     if (cqe.res >= 0) {
                         const new_fd: i32 = cqe.res;
                         try conns.put(new_fd, .{});
-                        const c = conns.getPtr(new_fd).?;
-                        const sqe = try ring.get_sqe();
-                        sqe.prep_recv(new_fd, &c.rx, 0);
-                        sqe.user_data = ud(.recv, new_fd);
+                        // Submit multi-shot recv on the new connection.
+                        _ = try buf_group.recv_multishot(ud(.recv, new_fd), new_fd, 0);
                     }
-                    // Multi-shot accept: re-submit only if F_MORE absent (ended).
                     if (cqe.flags & linux.IORING_CQE_F_MORE == 0) {
                         const acc_sqe = try ring.get_sqe();
                         acc_sqe.prep_multishot_accept(listen_fd, &accept_addr, &accept_len, 0);
@@ -116,17 +129,24 @@ fn server_worker(listen_fd: i32, counter: *std.atomic.Value(u64), stop: *std.ato
                         std.posix.close(fd);
                         continue;
                     }
-                    const c = conns.getPtr(fd) orelse continue;
+                    const c = conns.getPtr(fd) orelse {
+                        buf_group.put(cqe) catch {};
+                        continue;
+                    };
+                    // We don't actually need the recv'd data — just need to
+                    // know a request arrived. Return buffer immediately, send response.
+                    buf_group.put(cqe) catch {};
                     const sqe = try ring.get_sqe();
                     sqe.prep_send(fd, &c.tx, 0);
                     sqe.user_data = ud(.send, fd);
+                    // Re-submit multishot recv if it ended.
+                    if (cqe.flags & linux.IORING_CQE_F_MORE == 0) {
+                        _ = try buf_group.recv_multishot(ud(.recv, fd), fd, 0);
+                    }
                 },
                 .send => {
                     _ = counter.fetchAdd(1, .monotonic);
-                    const c = conns.getPtr(fd) orelse continue;
-                    const sqe = try ring.get_sqe();
-                    sqe.prep_recv(fd, &c.rx, 0);
-                    sqe.user_data = ud(.recv, fd);
+                    // Multi-shot recv keeps producing CQEs; nothing to re-submit.
                 },
             }
         }
