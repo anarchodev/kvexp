@@ -274,6 +274,18 @@ pub const Layer = struct {
     /// and release without external coordination.
     refcount: std.atomic.Value(u32),
 
+    /// Phase 2e.A: cached SHA-256 of this Layer's contents. The
+    /// canonical encoding is a pure function of the entries map, so
+    /// the value is computed once and cached for the Layer's
+    /// lifetime. `hash_lock` gates the one-time compute (taken on
+    /// every `hash()` call — the lock is uncontended in steady state
+    /// and the cost is ~10ns vs the alternative of a more elaborate
+    /// double-checked acquire/release pattern). Layers that never
+    /// have `hash()` called pay nothing.
+    hash_lock: std.Thread.Mutex = .{},
+    hash_value: [32]u8 = undefined,
+    hash_ready: bool = false,
+
     /// Look up `key` in this layer. Returns:
     ///   * `null`           — key absent from this layer; caller
     ///                        descends to the next layer below.
@@ -335,6 +347,102 @@ pub const Layer = struct {
     /// Entry count (values + tombstones combined). Test introspection.
     pub fn count(self: *const Layer) usize {
         return self.entries.count();
+    }
+
+    /// Deterministic SHA-256 of this Layer's contents (Phase 2e.A).
+    /// Two Layers with identical entries — regardless of insertion
+    /// order — produce byte-identical hashes; that's the property
+    /// the cross-replica divergence tripwire (aria-side) depends on.
+    ///
+    /// Canonical encoding (the bytes fed to SHA-256):
+    ///
+    ///     for each (key, entry) in entries sorted by key
+    ///                              (std.mem.lessThan(u8, …)):
+    ///         u32  key.len  (little-endian)
+    ///         u8…  key
+    ///         u8   tag         (0 = .value, 1 = .tombstone)
+    ///         u32  val.len  (little-endian; 0 for tombstones)
+    ///         u8…  val         (empty for tombstones)
+    ///
+    /// Empty Layers hash to SHA-256 of the empty byte stream — a
+    /// well-defined fixed value.
+    ///
+    /// Lazy + cached: the first caller computes under `hash_lock`
+    /// and stores; subsequent callers acquire the (uncontended) lock
+    /// and return the cached value. Cost on the first call is
+    /// O(N log N) sort + O(total bytes) hash; cost on every later
+    /// call is a lock acquire+release and a 32-byte copy.
+    ///
+    /// Panics on OOM allocating the sort scratch.
+    pub fn hash(self: *Layer) [32]u8 {
+        self.hash_lock.lock();
+        defer self.hash_lock.unlock();
+        if (self.hash_ready) return self.hash_value;
+        self.hash_value = self.computeHashImmediate();
+        self.hash_ready = true;
+        return self.hash_value;
+    }
+
+    /// Same computation as `hash`, but without the lock and without
+    /// updating the cache — test introspection so callers can assert
+    /// determinism without poking at the cache state. Always returns
+    /// the canonical digest; redundant calls re-do the work.
+    pub fn computeHashImmediate(self: *const Layer) [32]u8 {
+        var sha = std.crypto.hash.sha2.Sha256.init(.{});
+
+        const n = self.entries.count();
+        if (n == 0) {
+            var digest: [32]u8 = undefined;
+            sha.final(&digest);
+            return digest;
+        }
+
+        // Collect (key, entry) pairs into an indirect array so we can
+        // sort them by key without touching the hashmap. Layer's
+        // allocator owns the scratch; freed before return.
+        const SortItem = struct {
+            key: []const u8,
+            entry: OverlayEntry,
+        };
+        const sorted = self.allocator.alloc(SortItem, n) catch
+            @panic("OOM allocating sort scratch in Layer.computeHashImmediate");
+        defer self.allocator.free(sorted);
+
+        var i: usize = 0;
+        var it = self.entries.iterator();
+        while (it.next()) |e| : (i += 1) {
+            sorted[i] = .{ .key = e.key_ptr.*, .entry = e.value_ptr.* };
+        }
+
+        const lessThan = struct {
+            fn lt(_: void, a: SortItem, b: SortItem) bool {
+                return std.mem.lessThan(u8, a.key, b.key);
+            }
+        }.lt;
+        std.mem.sort(SortItem, sorted, {}, lessThan);
+
+        var len_buf: [4]u8 = undefined;
+        for (sorted) |si| {
+            std.mem.writeInt(u32, &len_buf, @intCast(si.key.len), .little);
+            sha.update(&len_buf);
+            sha.update(si.key);
+            switch (si.entry) {
+                .value => |v| {
+                    sha.update(&[_]u8{0}); // tag = .value
+                    std.mem.writeInt(u32, &len_buf, @intCast(v.len), .little);
+                    sha.update(&len_buf);
+                    sha.update(v);
+                },
+                .tombstone => {
+                    sha.update(&[_]u8{1}); // tag = .tombstone
+                    std.mem.writeInt(u32, &len_buf, 0, .little);
+                    // no value bytes
+                },
+            }
+        }
+        var digest: [32]u8 = undefined;
+        sha.final(&digest);
+        return digest;
     }
 
     /// Terminal mutation: transfer ownership of every key/value buffer
@@ -613,6 +721,141 @@ test "Layer: drainIntoOverlay transfers entries; layer left empty" {
     try testing.expect(dest.getLocked("dead").? == .tombstone);
     // bytes: collide=7+3, other=5+9, fresh=5+1, dead=4 = 10+14+6+4 = 34
     try testing.expectEqual(@as(usize, 34), dest.bytes);
+}
+
+// ── Phase 2e.A: Layer.hash ────────────────────────────────────────────
+
+test "Layer.hash: empty layer hashes to a well-defined, stable value" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    ov.lock.lock();
+    const layer = ov.sealLocked(0);
+    ov.lock.unlock();
+    defer layer.release();
+
+    // SHA-256 of the empty byte stream — the canonical zero-entry
+    // digest. This is a fixed constant; if the encoding ever
+    // changes (a non-empty header / version byte / etc.), this test
+    // fails loudly and reminds you to bump LAYER_BLOB_VERSION too.
+    const empty_sha256 = [_]u8{
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
+        0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+        0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c,
+        0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+    };
+    try testing.expectEqualSlices(u8, &empty_sha256, &layer.hash());
+}
+
+test "Layer.hash: insertion order does NOT affect the digest" {
+    var a = Overlay.init(testing.allocator);
+    defer a.deinit();
+    a.lock.lock();
+    a.putLocked("a", "1");
+    a.putLocked("b", "2");
+    a.putLocked("c", "3");
+    a.tombstoneLocked("d");
+    const la = a.sealLocked(0);
+    a.lock.unlock();
+    defer la.release();
+
+    var b = Overlay.init(testing.allocator);
+    defer b.deinit();
+    b.lock.lock();
+    // Same writes, scrambled insertion order.
+    b.tombstoneLocked("d");
+    b.putLocked("c", "3");
+    b.putLocked("a", "1");
+    b.putLocked("b", "2");
+    const lb = b.sealLocked(0);
+    b.lock.unlock();
+    defer lb.release();
+
+    try testing.expectEqualSlices(u8, &la.hash(), &lb.hash());
+}
+
+test "Layer.hash: layer_id does NOT affect the digest" {
+    // Two Layers with identical entries but different ids must hash
+    // the same — the tripwire compares *content*, not bookkeeping.
+    var a = Overlay.init(testing.allocator);
+    defer a.deinit();
+    a.lock.lock();
+    a.putLocked("k", "v");
+    const la = a.sealLocked(0);
+    a.lock.unlock();
+    defer la.release();
+
+    var b = Overlay.init(testing.allocator);
+    defer b.deinit();
+    b.lock.lock();
+    b.putLocked("k", "v");
+    const lb = b.sealLocked(99); // different id
+    b.lock.unlock();
+    defer lb.release();
+
+    try testing.expectEqualSlices(u8, &la.hash(), &lb.hash());
+}
+
+test "Layer.hash: cached value matches computeHashImmediate" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    ov.lock.lock();
+    ov.putLocked("k1", "v1");
+    ov.putLocked("k2", "v2");
+    ov.tombstoneLocked("dead");
+    const layer = ov.sealLocked(7);
+    ov.lock.unlock();
+    defer layer.release();
+
+    const direct = layer.computeHashImmediate();
+    const cached_first = layer.hash();
+    const cached_second = layer.hash();
+    try testing.expectEqualSlices(u8, &direct, &cached_first);
+    try testing.expectEqualSlices(u8, &cached_first, &cached_second);
+    // hash_ready must flip to true.
+    try testing.expect(layer.hash_ready);
+}
+
+test "Layer.hash: tombstone and empty-value writes differ in the digest" {
+    // `tombstone(k)` and `put(k, "")` look superficially similar but
+    // are semantically distinct (delete vs zero-byte value). The
+    // tag byte in the canonical encoding ensures their hashes diverge.
+    var t = Overlay.init(testing.allocator);
+    defer t.deinit();
+    t.lock.lock();
+    t.tombstoneLocked("k");
+    const lt = t.sealLocked(0);
+    t.lock.unlock();
+    defer lt.release();
+
+    var v = Overlay.init(testing.allocator);
+    defer v.deinit();
+    v.lock.lock();
+    v.putLocked("k", "");
+    const lv = v.sealLocked(0);
+    v.lock.unlock();
+    defer lv.release();
+
+    try testing.expect(!std.mem.eql(u8, &lt.hash(), &lv.hash()));
+}
+
+test "Layer.hash: different content produces different digests" {
+    var a = Overlay.init(testing.allocator);
+    defer a.deinit();
+    a.lock.lock();
+    a.putLocked("k", "v1");
+    const la = a.sealLocked(0);
+    a.lock.unlock();
+    defer la.release();
+
+    var b = Overlay.init(testing.allocator);
+    defer b.deinit();
+    b.lock.lock();
+    b.putLocked("k", "v2");
+    const lb = b.sealLocked(0);
+    b.lock.unlock();
+    defer lb.release();
+
+    try testing.expect(!std.mem.eql(u8, &la.hash(), &lb.hash()));
 }
 
 test "Layer: overlay reusable after seal (next round writes fresh)" {
