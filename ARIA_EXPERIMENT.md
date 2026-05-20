@@ -742,6 +742,14 @@ scoped large refactor.
 
 ## Benchmark: JS-free substrate floor (`zig build bench`)
 
+> **Location update (2026-05-20):** the OCC / Pool / scheduling benches
+> moved to the sibling `aria` repo (`../aria/src/`). Run them with
+> `cd ../aria && zig build bench`. Numbers and code are unchanged; only
+> the file paths shifted. Inline pointers below still name the original
+> kvexp file (kept for historical fidelity); the same identifiers now
+> live in `aria/src/bench.zig`, `aria/src/occ.zig`,
+> `aria/src/scheduling.zig`, `aria/src/coord.zig`.
+
 `src/bench.zig` `benchIntentSerial` / `benchIntentDetCheck`: a pure-Zig
 stand-in for the JS handler exercising execute→seal→bless over current kvexp
 primitives. No raft, no JS, no delta-layers — isolates the cost of the *API
