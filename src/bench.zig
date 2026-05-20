@@ -956,7 +956,6 @@ fn chainAtomicVsPrefixPeel(allocator: std.mem.Allocator) !void {
     const W: usize = 16;
     const WORK_NS: u64 = 1_000_000;
     const conflict_shard: usize = N * H; // distinct from any (chain,pos) private shard
-    const k_total: usize = N * H + 1;
 
     // Stable per-(chain,position) private keys; one shared conflict key.
     const priv_bufs = try allocator.alloc([12]u8, N * H);
@@ -980,21 +979,42 @@ fn chainAtomicVsPrefixPeel(allocator: std.mem.Allocator) !void {
         .{ N, H, W, WORK_NS / 1000 },
     );
 
+    // chain-W: pick chain count = W so chain-atomic doesn't underutilize.
+    // Same total handlers (N*H) but in W chains of (N*H/W) each.
+    const N_W: usize = W;
+    const H_W: usize = (N * H) / N_W;
+
     for (cases) |cs| {
-        // chain-atomic bag: N compounds, each .h=H, stamping conflict shard (if any).
+        // chain-atomic (N=8): the under-sized baseline — 8 of 16 workers idle.
         var ca: std.ArrayListUnmanaged(OccIntent) = .empty;
         defer ca.deinit(allocator);
         for (0..N) |c| {
-            const sh = if (cs.pos != null) conflict_shard else c; // each chain its own shard when no conflict
+            const sh = if (cs.pos != null) conflict_shard else c;
             try ca.append(allocator, .{
                 .tid = c,
-                .key = priv_slices[c * H], // any per-chain key; only sum-total matters
+                .key = priv_slices[c * H],
                 .shard = sh,
                 .h = H,
             });
         }
 
-        // prefix-peel bag: N*H individual handlers with composite tid.
+        // chain-W (N=W): the free fix. Same chain-atomic semantics, but
+        // chain count matches workers → no idle workers.
+        var cw: std.ArrayListUnmanaged(OccIntent) = .empty;
+        defer cw.deinit(allocator);
+        for (0..N_W) |c| {
+            // Private shards in a separate range so they don't collide with
+            // prefix-peel's per-(chain,pos) shards or the conflict_shard.
+            const sh = if (cs.pos != null) conflict_shard else (c + N * H + 1);
+            try cw.append(allocator, .{
+                .tid = c,
+                .key = priv_slices[c * H_W], // 16 distinct keys: 0, 4, ..., 60
+                .shard = sh,
+                .h = H_W,
+            });
+        }
+
+        // prefix-peel: per-handler composite tids + cascade.
         var pp: std.ArrayListUnmanaged(OccIntent) = .empty;
         defer pp.deinit(allocator);
         for (0..N) |c| {
@@ -1011,15 +1031,18 @@ fn chainAtomicVsPrefixPeel(allocator: std.mem.Allocator) !void {
             }
         }
 
-        const ca_r = try runDrainBag(allocator, ca.items, k_total, W, WORK_NS, 1.0, false);
-        const pp_r = try runDrainBag(allocator, pp.items, k_total, W, WORK_NS, 1.0, true);
+        const big_k = N * H + N_W + 2; // covers conflict_shard + per-strategy private shards
+        const ca_r = try runDrainBag(allocator, ca.items, big_k, W, WORK_NS, 1.0, false);
+        const cw_r = try runDrainBag(allocator, cw.items, big_k, W, WORK_NS, 1.0, false);
+        const pp_r = try runDrainBag(allocator, pp.items, big_k, W, WORK_NS, 1.0, true);
 
         const ca_ms = @as(f64, @floatFromInt(ca_r.wall_ns)) / 1e6;
+        const cw_ms = @as(f64, @floatFromInt(cw_r.wall_ns)) / 1e6;
         const pp_ms = @as(f64, @floatFromInt(pp_r.wall_ns)) / 1e6;
-        const win = ca_ms / pp_ms;
         std.debug.print(
-            "  {s}  chain-atomic {d:>7.2}ms (r={d:>2}, ex={d:>4})   prefix-peel {d:>7.2}ms (r={d:>2}, ex={d:>4})   {d:>4.1}× win\n",
-            .{ cs.name, ca_ms, ca_r.rounds, ca_r.execs, pp_ms, pp_r.rounds, pp_r.execs, win },
+            "  {s}  chain-atomic(N=8) {d:>6.2}ms   chain-W(N=16) {d:>6.2}ms   prefix-peel {d:>6.2}ms" ++
+                "   (cw/pp={d:.1}×)\n",
+            .{ cs.name, ca_ms, cw_ms, pp_ms, cw_ms / pp_ms },
         );
     }
 }
