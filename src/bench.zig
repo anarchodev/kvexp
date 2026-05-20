@@ -527,32 +527,45 @@ fn spin(ns: u64) void {
 }
 
 // Reusable N-way barrier (coordinator + workers all participate).
-const Barrier = struct {
-    m: std.Thread.Mutex = .{},
-    c: std.Thread.Condition = .{},
+// Sense-reversing spin barrier (Mellor-Crummey/Scott). Zero syscalls
+// per crossing: last arriver resets the count and flips a global sense
+// bit; others spin (with pause hint) until the sense matches their
+// local. Each caller owns a `bool` flipped per call. Tradeoff: T-1
+// cores burn CPU waiting on the straggler — fine when T ≤ cores, bad
+// under oversubscription. The release-store of `sense` publishes the
+// count reset to acquire-loaders.
+const SpinBarrier = struct {
     target: usize,
-    count: usize = 0,
-    gen: usize = 0,
-    fn wait(self: *Barrier) void {
-        self.m.lock();
-        const g = self.gen;
-        self.count += 1;
-        if (self.count == self.target) {
-            self.count = 0;
-            self.gen +%= 1;
-            self.c.broadcast();
-            self.m.unlock();
+    count: std.atomic.Value(usize),
+    sense: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn init(target: usize) SpinBarrier {
+        return .{
+            .target = target,
+            .count = std.atomic.Value(usize).init(target),
+        };
+    }
+
+    fn wait(self: *SpinBarrier, local_sense: *bool) void {
+        local_sense.* = !local_sense.*;
+        const my_sense = local_sense.*;
+        const prev = self.count.fetchSub(1, .acq_rel);
+        if (prev == 1) {
+            // Last in: reset count, then flip the release flag.
+            self.count.store(self.target, .release);
+            self.sense.store(my_sense, .release);
         } else {
-            while (g == self.gen) self.c.wait(&self.m);
-            self.m.unlock();
+            while (self.sense.load(.acquire) != my_sense) {
+                std.atomic.spinLoopHint();
+            }
         }
     }
 };
 
 // Persistent pool shared state. Coordinator sets the per-round slices
-// before B1; the barrier's mutex publishes them to workers.
+// before B1; the barrier's release/acquire publishes them to workers.
 const Pool = struct {
-    bar: Barrier,
+    bar: SpinBarrier,
     stop: bool = false,
     bag: []const OccIntent = &.{},
     outs: []OccOut = &.{},
@@ -573,8 +586,9 @@ const Pool = struct {
 // so write-reservation alone suffices; a general handler also needs a
 // read-reservation table for the RAW∧WAR clause.
 fn poolWorker(p: *Pool, idx: usize) void {
+    var sense: bool = false; // per-thread local sense for the spin barrier
     while (true) {
-        p.bar.wait(); // B1
+        p.bar.wait(&sense); // B1
         if (p.stop) return;
         const len = p.bag.len;
         const chunk = (len + p.nthreads - 1) / p.nthreads;
@@ -588,14 +602,14 @@ fn poolWorker(p: *Pool, idx: usize) void {
             const shard = p.bag[i].tid % p.k;
             _ = @atomicRmw(u64, &p.wres[shard], .Min, p.bag[i].tid, .monotonic);
         }
-        p.bar.wait(); // B2 — all reservations stamped
+        p.bar.wait(&sense); // B2 — all reservations stamped
 
         i = lo;
         while (i < hi) : (i += 1) {
             const shard = p.bag[i].tid % p.k;
             p.commit[i] = (@atomicLoad(u64, &p.wres[shard], .monotonic) == p.bag[i].tid);
         }
-        p.bar.wait(); // B3 — all decisions done; coordinator seals
+        p.bar.wait(&sense); // B3 — all decisions done; coordinator seals
     }
 }
 
@@ -640,7 +654,7 @@ fn drainParallel(
     defer allocator.free(wres);
 
     var pool = Pool{
-        .bar = .{ .target = threads + 1 },
+        .bar = SpinBarrier.init(threads + 1),
         .frozen = &c,
         .k = k,
         .work_ns = work_ns,
@@ -651,6 +665,7 @@ fn drainParallel(
     defer allocator.free(th);
     for (0..threads) |t| th[t] = try std.Thread.spawn(.{}, poolWorker, .{ &pool, t });
 
+    var coord_sense: bool = false; // coordinator's local sense for the spin barrier
     var rounds: usize = 0;
     var execs: usize = 0;
     var timer = try std.time.Timer.start();
@@ -668,9 +683,9 @@ fn drainParallel(
         pool.bag = bag.items;
         pool.outs = outs;
         pool.commit = commit;
-        pool.bar.wait(); // B1 release
-        pool.bar.wait(); // B2
-        pool.bar.wait(); // B3
+        pool.bar.wait(&coord_sense); // B1 release
+        pool.bar.wait(&coord_sense); // B2
+        pool.bar.wait(&coord_sense); // B3
 
         // seal: apply survivors (serial, O(round) — only the apply, the
         // resolve already happened in parallel above).
@@ -710,7 +725,7 @@ fn drainParallel(
         }
     }
     pool.stop = true;
-    pool.bar.wait(); // final B1: workers wake, see stop, return
+    pool.bar.wait(&coord_sense); // final B1: workers wake, see stop, return
     for (0..threads) |t| th[t].join();
 
     // Serializability check (asserts survive ReleaseFast — explicit).
