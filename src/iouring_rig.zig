@@ -33,6 +33,55 @@ const BUF_GROUP_ID: u16 = 1;
 // carries the slot index instead of the fd; conns[slot].fd has the kernel fd.
 const MAX_CONNS_PER_WORKER: usize = 4096;
 
+// Split-simulator: periodically rendezvous all server workers at a barrier
+// to simulate a hot-tenant split mobilization. SPLIT_HZ = 0 disables.
+// SPLIT_WORK_NS controls the cost of the simulated cooperative work
+// (spin while all workers wait).
+const SPLIT_HZ: u64 = 0; // overridden via SPLIT_HZ_OVERRIDE if non-zero
+const SPLIT_WORK_NS: u64 = 1_000_000; // 1ms simulated parallel split work
+
+// Mellor-Crummey/Scott sense-reversing spin barrier (matches the one in
+// src/bench.zig). Each caller owns a local sense bool; flipping it
+// alternates with the global sense. Last arriver resets count and
+// publishes sense; others spin on acquire-load.
+const SplitBarrier = struct {
+    target: usize,
+    count: std.atomic.Value(usize),
+    sense: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn init(target: usize) SplitBarrier {
+        return .{
+            .target = target,
+            .count = std.atomic.Value(usize).init(target),
+        };
+    }
+
+    fn wait(self: *SplitBarrier, local_sense: *bool) void {
+        local_sense.* = !local_sense.*;
+        const my_sense = local_sense.*;
+        const prev = self.count.fetchSub(1, .acq_rel);
+        if (prev == 1) {
+            self.count.store(self.target, .release);
+            self.sense.store(my_sense, .release);
+        } else {
+            while (self.sense.load(.acquire) != my_sense) {
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+};
+
+// Shared state: split generation. Workers compare against their last-seen
+// value; mismatch means a split is pending → join barrier.
+var split_gen: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+var split_barrier: SplitBarrier = SplitBarrier.init(1); // patched in main
+
+fn spin(ns: u64) void {
+    if (ns == 0) return;
+    var t = std.time.Timer.start() catch return;
+    while (t.read() < ns) {}
+}
+
 const Op = enum(u32) { accept, recv, send };
 
 inline fn ud(op: Op, fd: i32) u64 {
@@ -121,7 +170,19 @@ fn server_worker(port: u16, counter: *std.atomic.Value(u64), stop: *std.atomic.V
     _ = try ring.submit();
 
     var cqes_buf: [64]linux.io_uring_cqe = undefined;
+    var local_sense: bool = false;
+    var my_split_gen: u64 = 0;
     while (!stop.load(.acquire)) {
+        // Check for pending split. If gen advanced, join barrier with peers,
+        // do simulated split work, then resume normal CQE processing.
+        const cur_gen = split_gen.load(.acquire);
+        if (cur_gen != my_split_gen) {
+            my_split_gen = cur_gen;
+            split_barrier.wait(&local_sense);
+            // Cooperative simulated split work: every worker spins together.
+            spin(SPLIT_WORK_NS);
+            split_barrier.wait(&local_sense);
+        }
         _ = ring.submit() catch {};
         const n = ring.copy_cqes(&cqes_buf, 0) catch 0;
         if (n == 0) {
@@ -229,44 +290,69 @@ fn client_thread(port: u16, num_conns: usize, stop: *std.atomic.Value(bool)) !vo
     }
 }
 
-pub fn main() !void {
-    const alloc = std.heap.c_allocator;
-    // Main creates a temp listen socket just to discover an ephemeral port,
-    // then closes it. Workers each bind their own listen sockets to that
-    // port via SO_REUSEPORT.
-    const port_disco = try make_listen(0);
-    const port = port_disco.port;
-    std.posix.close(port_disco.fd);
-    std.debug.print("io_uring rig: listening on 127.0.0.1:{d}\n", .{port});
+fn split_injector(split_hz: u64, stop: *std.atomic.Value(bool)) void {
+    if (split_hz == 0) return;
+    const interval_ns = std.time.ns_per_s / split_hz;
+    while (!stop.load(.acquire)) {
+        std.Thread.sleep(interval_ns);
+        if (stop.load(.acquire)) break;
+        _ = split_gen.fetchAdd(1, .release);
+    }
+}
 
+fn run_once(alloc: std.mem.Allocator, port: u16, split_hz: u64) !u64 {
     var counter = std.atomic.Value(u64).init(0);
     var stop = std.atomic.Value(bool).init(false);
+    split_gen.store(0, .release);
+    split_barrier = SplitBarrier.init(NUM_SERVER_WORKERS);
 
-    // N server workers, all sharing the same listen fd. Each ring submits
-    // multi-shot accept; kernel distributes new connections among the
-    // rings' accept queues. Each accepted conn lives on the ring that
-    // accepted it (own buf_group, own conn map).
     const servers = try alloc.alloc(std.Thread, NUM_SERVER_WORKERS);
     defer alloc.free(servers);
     for (servers) |*t| t.* = try std.Thread.spawn(.{}, server_worker, .{ port, &counter, &stop });
 
-    // Give workers a moment to bind their listen sockets before clients connect.
     std.Thread.sleep(50 * std.time.ns_per_ms);
 
     const clients = try alloc.alloc(std.Thread, NUM_CLIENT_THREADS);
     defer alloc.free(clients);
     for (clients) |*t| t.* = try std.Thread.spawn(.{}, client_thread, .{ port, CONNS_PER_THREAD, &stop });
 
+    const injector = try std.Thread.spawn(.{}, split_injector, .{ split_hz, &stop });
+
     std.Thread.sleep(DURATION_NS);
     stop.store(true, .release);
 
     for (clients) |t| t.join();
+    // Flush any pending rendezvous so workers can exit cleanly.
+    _ = split_gen.fetchAdd(1, .release);
+    injector.join();
     for (servers) |t| t.join();
 
-    const total = counter.load(.monotonic);
-    const dur_s = @as(f64, @floatFromInt(DURATION_NS)) / 1e9;
+    return counter.load(.monotonic);
+}
+
+pub fn main() !void {
+    const alloc = std.heap.c_allocator;
+    const port_disco = try make_listen(0);
+    const port = port_disco.port;
+    std.posix.close(port_disco.fd);
+
     std.debug.print(
-        "  {d} servers, {d}×{d}={d} conns, {d:.2}s   total={d}   throughput={d:.1}k req/s\n",
-        .{ NUM_SERVER_WORKERS, NUM_CLIENT_THREADS, CONNS_PER_THREAD, NUM_CLIENT_THREADS * CONNS_PER_THREAD, dur_s, total, @as(f64, @floatFromInt(total)) / dur_s / 1000.0 },
+        "io_uring rig: hot-tenant split simulator  ({d} workers, {d}x{d} conns, {d:.1}s/run, split work {d}us)\n",
+        .{ NUM_SERVER_WORKERS, NUM_CLIENT_THREADS, CONNS_PER_THREAD, @as(f64, @floatFromInt(DURATION_NS)) / 1e9, SPLIT_WORK_NS / 1000 },
     );
+
+    const hzs = [_]u64{ 0, 10, 100, 1000 };
+    const dur_s = @as(f64, @floatFromInt(DURATION_NS)) / 1e9;
+    var baseline_rate: f64 = 0;
+    for (hzs) |hz| {
+        const total = try run_once(alloc, port, hz);
+        const rate = @as(f64, @floatFromInt(total)) / dur_s;
+        if (hz == 0) baseline_rate = rate;
+        const drop = if (baseline_rate > 0) (1.0 - rate / baseline_rate) * 100.0 else 0;
+        if (hz == 0) {
+            std.debug.print("  split   0 Hz: {d:>9.0} req/s   (baseline)\n", .{rate});
+        } else {
+            std.debug.print("  split {d:>3} Hz: {d:>9.0} req/s   ({d:>5.1}% drop)\n", .{ hz, rate, drop });
+        }
+    }
 }
