@@ -1318,6 +1318,319 @@ fn coordMobilize(
     return .{ .a_lat_ns = a_lat, .b_fifo_lat_ns = bf_lat, .b_pri_lat_ns = bp_lat };
 }
 
+// ─── Lock-free variant of the coordination bench ────────────────────
+//
+// Same shootout as above but with a bounded lock-free MPSC ring per
+// worker instead of mutex+condvar. Per-slot atomic ready flag; producers
+// fetchAdd tail; single consumer advances head. pushFront only supports
+// the marker variant (sets a separate atomic flag the consumer checks
+// first). Ring capacity must be power-of-2; sized large enough that the
+// bench doesn't wrap.
+
+const LFSlot = struct {
+    ready: std.atomic.Value(u32) align(64) = .{ .raw = 0 },
+    item: WorkItem = undefined,
+};
+
+const LockFreeQ = struct {
+    buf: []LFSlot,
+    mask: usize,
+    head: std.atomic.Value(usize) align(64) = .{ .raw = 0 },
+    tail: std.atomic.Value(usize) align(64) = .{ .raw = 0 },
+    priority: std.atomic.Value(u32) align(64) = .{ .raw = 0 },
+
+    fn init(allocator: std.mem.Allocator, cap_pow2: usize) !LockFreeQ {
+        std.debug.assert(@popCount(cap_pow2) == 1);
+        const buf = try allocator.alloc(LFSlot, cap_pow2);
+        for (buf) |*s| s.* = .{};
+        return .{ .buf = buf, .mask = cap_pow2 - 1 };
+    }
+
+    fn deinit(self: *LockFreeQ, allocator: std.mem.Allocator) void {
+        allocator.free(self.buf);
+        self.* = undefined;
+    }
+
+    fn pushBack(self: *LockFreeQ, item: WorkItem) void {
+        const t = self.tail.fetchAdd(1, .acq_rel);
+        const slot = &self.buf[t & self.mask];
+        // Wait for slot to be empty (ring wrap-around — shouldn't fire if cap is big enough)
+        while (slot.ready.load(.acquire) != 0) std.atomic.spinLoopHint();
+        slot.item = item;
+        slot.ready.store(1, .release);
+    }
+
+    fn pushFrontMarker(self: *LockFreeQ) void {
+        self.priority.store(1, .release);
+    }
+
+    fn pop(self: *LockFreeQ) WorkItem {
+        if (self.priority.swap(0, .acq_rel) != 0) return .marker;
+        const h = self.head.load(.monotonic);
+        const slot = &self.buf[h & self.mask];
+        while (slot.ready.load(.acquire) == 0) {
+            std.atomic.spinLoopHint();
+            // Re-check priority in case marker arrives while we're polling empty.
+            if (self.priority.swap(0, .acq_rel) != 0) return .marker;
+        }
+        const item = slot.item;
+        slot.ready.store(0, .release);
+        self.head.store(h + 1, .release);
+        return item;
+    }
+};
+
+const CoordCtxA_LF = struct {
+    queues: []LockFreeQ,
+    barrier: *SpinBarrier,
+    split_flag: *std.atomic.Value(bool),
+    start: std.time.Instant,
+    mobilize_ns: []u64,
+};
+
+const CoordCtxB_LF = struct {
+    queues: []LockFreeQ,
+    start: std.time.Instant,
+    mobilize_ns: []u64,
+};
+
+fn coordWorkerA_LF(ctx: *CoordCtxA_LF, idx: usize) void {
+    var sense: bool = false;
+    while (true) {
+        ctx.barrier.wait(&sense);
+        if (ctx.split_flag.load(.acquire)) {
+            const now = std.time.Instant.now() catch return;
+            ctx.mobilize_ns[idx] = now.since(ctx.start);
+            return;
+        }
+        const item = ctx.queues[idx].pop();
+        switch (item) {
+            .compound => |ns| spin(ns),
+            .stop => return,
+            .marker => unreachable,
+        }
+    }
+}
+
+fn coordWorkerB_LF(ctx: *CoordCtxB_LF, idx: usize) void {
+    while (true) {
+        const item = ctx.queues[idx].pop();
+        switch (item) {
+            .compound => |ns| spin(ns),
+            .marker => {
+                const now = std.time.Instant.now() catch return;
+                ctx.mobilize_ns[idx] = now.since(ctx.start);
+                return;
+            },
+            .stop => return,
+        }
+    }
+}
+
+fn coordSteadyLF(
+    allocator: std.mem.Allocator,
+    n_workers: usize,
+    k_items: usize,
+    work_ns: u64,
+) !SteadyResult {
+    const ring_cap = std.math.ceilPowerOfTwo(usize, k_items + 8) catch unreachable;
+
+    // === Scheme A on lock-free queue ===
+    const qa = try allocator.alloc(LockFreeQ, n_workers);
+    defer {
+        for (qa) |*q| q.deinit(allocator);
+        allocator.free(qa);
+    }
+    for (qa) |*q| q.* = try LockFreeQ.init(allocator, ring_cap);
+    for (qa) |*q| {
+        for (0..k_items) |_| q.pushBack(.{ .compound = work_ns });
+        q.pushBack(.stop);
+    }
+    var bar_a = SpinBarrier.init(n_workers);
+    var flag_a = std.atomic.Value(bool).init(false);
+    const mob_a = try allocator.alloc(u64, n_workers);
+    defer allocator.free(mob_a);
+    @memset(mob_a, 0);
+    const ths_a = try allocator.alloc(std.Thread, n_workers);
+    defer allocator.free(ths_a);
+    const start_a = std.time.Instant.now() catch unreachable;
+    var ctx_a = CoordCtxA_LF{
+        .queues = qa,
+        .barrier = &bar_a,
+        .split_flag = &flag_a,
+        .start = start_a,
+        .mobilize_ns = mob_a,
+    };
+    for (0..n_workers) |i| ths_a[i] = try std.Thread.spawn(.{}, coordWorkerA_LF, .{ &ctx_a, i });
+    for (ths_a) |t| t.join();
+    const a_ns = (std.time.Instant.now() catch unreachable).since(start_a);
+
+    // === Scheme B on lock-free queue ===
+    const qb = try allocator.alloc(LockFreeQ, n_workers);
+    defer {
+        for (qb) |*q| q.deinit(allocator);
+        allocator.free(qb);
+    }
+    for (qb) |*q| q.* = try LockFreeQ.init(allocator, ring_cap);
+    for (qb) |*q| {
+        for (0..k_items) |_| q.pushBack(.{ .compound = work_ns });
+        q.pushBack(.stop);
+    }
+    const mob_b = try allocator.alloc(u64, n_workers);
+    defer allocator.free(mob_b);
+    @memset(mob_b, 0);
+    const ths_b = try allocator.alloc(std.Thread, n_workers);
+    defer allocator.free(ths_b);
+    const start_b = std.time.Instant.now() catch unreachable;
+    var ctx_b = CoordCtxB_LF{ .queues = qb, .start = start_b, .mobilize_ns = mob_b };
+    for (0..n_workers) |i| ths_b[i] = try std.Thread.spawn(.{}, coordWorkerB_LF, .{ &ctx_b, i });
+    for (ths_b) |t| t.join();
+    const b_ns = (std.time.Instant.now() catch unreachable).since(start_b);
+
+    return .{ .a_ns = a_ns, .b_ns = b_ns, .ideal_ns = k_items * work_ns };
+}
+
+fn coordMobilizeLF(
+    allocator: std.mem.Allocator,
+    n_workers: usize,
+    m_items: usize,
+    work_ns: u64,
+    inject_after_ns: u64,
+) !MobilizeResult {
+    const ring_cap = std.math.ceilPowerOfTwo(usize, m_items + 8) catch unreachable;
+    const ths = try allocator.alloc(std.Thread, n_workers);
+    defer allocator.free(ths);
+
+    // ---- Scheme A ----
+    const qa = try allocator.alloc(LockFreeQ, n_workers);
+    defer {
+        for (qa) |*q| q.deinit(allocator);
+        allocator.free(qa);
+    }
+    for (qa) |*q| q.* = try LockFreeQ.init(allocator, ring_cap);
+    for (qa) |*q| for (0..m_items) |_| q.pushBack(.{ .compound = work_ns });
+    var bar_a = SpinBarrier.init(n_workers);
+    var flag_a = std.atomic.Value(bool).init(false);
+    const mob_a = try allocator.alloc(u64, n_workers);
+    defer allocator.free(mob_a);
+    @memset(mob_a, 0);
+    const start_a = std.time.Instant.now() catch unreachable;
+    var ctx_a = CoordCtxA_LF{
+        .queues = qa,
+        .barrier = &bar_a,
+        .split_flag = &flag_a,
+        .start = start_a,
+        .mobilize_ns = mob_a,
+    };
+    for (0..n_workers) |i| ths[i] = try std.Thread.spawn(.{}, coordWorkerA_LF, .{ &ctx_a, i });
+    std.Thread.sleep(inject_after_ns);
+    const inject_a_ns = (std.time.Instant.now() catch unreachable).since(start_a);
+    flag_a.store(true, .release);
+    for (ths) |t| t.join();
+    var max_a: u64 = 0;
+    for (mob_a) |v| if (v > max_a) {
+        max_a = v;
+    };
+
+    // ---- Scheme B-FIFO ----
+    const qbf = try allocator.alloc(LockFreeQ, n_workers);
+    defer {
+        for (qbf) |*q| q.deinit(allocator);
+        allocator.free(qbf);
+    }
+    for (qbf) |*q| q.* = try LockFreeQ.init(allocator, ring_cap);
+    for (qbf) |*q| for (0..m_items) |_| q.pushBack(.{ .compound = work_ns });
+    const mob_bf = try allocator.alloc(u64, n_workers);
+    defer allocator.free(mob_bf);
+    @memset(mob_bf, 0);
+    const start_bf = std.time.Instant.now() catch unreachable;
+    var ctx_bf = CoordCtxB_LF{ .queues = qbf, .start = start_bf, .mobilize_ns = mob_bf };
+    for (0..n_workers) |i| ths[i] = try std.Thread.spawn(.{}, coordWorkerB_LF, .{ &ctx_bf, i });
+    std.Thread.sleep(inject_after_ns);
+    const inject_bf_ns = (std.time.Instant.now() catch unreachable).since(start_bf);
+    for (qbf) |*q| q.pushBack(.marker);
+    for (ths) |t| t.join();
+    var max_bf: u64 = 0;
+    for (mob_bf) |v| if (v > max_bf) {
+        max_bf = v;
+    };
+
+    // ---- Scheme B-Priority ----
+    const qbp = try allocator.alloc(LockFreeQ, n_workers);
+    defer {
+        for (qbp) |*q| q.deinit(allocator);
+        allocator.free(qbp);
+    }
+    for (qbp) |*q| q.* = try LockFreeQ.init(allocator, ring_cap);
+    for (qbp) |*q| for (0..m_items) |_| q.pushBack(.{ .compound = work_ns });
+    const mob_bp = try allocator.alloc(u64, n_workers);
+    defer allocator.free(mob_bp);
+    @memset(mob_bp, 0);
+    const start_bp = std.time.Instant.now() catch unreachable;
+    var ctx_bp = CoordCtxB_LF{ .queues = qbp, .start = start_bp, .mobilize_ns = mob_bp };
+    for (0..n_workers) |i| ths[i] = try std.Thread.spawn(.{}, coordWorkerB_LF, .{ &ctx_bp, i });
+    std.Thread.sleep(inject_after_ns);
+    const inject_bp_ns = (std.time.Instant.now() catch unreachable).since(start_bp);
+    for (qbp) |*q| q.pushFrontMarker();
+    for (ths) |t| t.join();
+    var max_bp: u64 = 0;
+    for (mob_bp) |v| if (v > max_bp) {
+        max_bp = v;
+    };
+
+    return .{
+        .a_lat_ns = max_a - inject_a_ns,
+        .b_fifo_lat_ns = max_bf - inject_bf_ns,
+        .b_pri_lat_ns = max_bp - inject_bp_ns,
+    };
+}
+
+fn coordSchemeCompareLockFree(allocator: std.mem.Allocator) !void {
+    const N: usize = 16;
+    std.debug.print(
+        "\nCoordination scheme (LOCK-FREE ring): A vs B-FIFO vs B-Priority  (N={d})\n" ++
+            "==============================================================\n",
+        .{N},
+    );
+
+    std.debug.print("  steady-state throughput:\n", .{});
+    const ks = [_]struct { work: u64, k: usize, label: []const u8 }{
+        .{ .work = 10_000, .k = 500, .label = " 10µs" },
+        .{ .work = 100_000, .k = 100, .label = "100µs" },
+        .{ .work = 1_000_000, .k = 30, .label = "  1ms" },
+    };
+    for (ks) |cfg| {
+        const r = try coordSteadyLF(allocator, N, cfg.k, cfg.work);
+        const a_ms = @as(f64, @floatFromInt(r.a_ns)) / 1e6;
+        const b_ms = @as(f64, @floatFromInt(r.b_ns)) / 1e6;
+        const ideal_ms = @as(f64, @floatFromInt(r.ideal_ns)) / 1e6;
+        const a_oh = (a_ms - ideal_ms) / ideal_ms * 100;
+        const b_oh = (b_ms - ideal_ms) / ideal_ms * 100;
+        std.debug.print(
+            "    work={s} K={d:>4}  ideal={d:>6.2}ms  A={d:>6.2}ms ({d:>5.1}% oh)   B={d:>6.2}ms ({d:>5.1}% oh)\n",
+            .{ cfg.label, cfg.k, ideal_ms, a_ms, a_oh, b_ms, b_oh },
+        );
+    }
+
+    std.debug.print("\n  mobilization latency:\n", .{});
+    const ms = [_]struct { work: u64, m: usize, inject: u64, label: []const u8 }{
+        .{ .work = 100_000, .m = 400, .inject = 5_000_000, .label = "100µs" },
+        .{ .work = 1_000_000, .m = 50, .inject = 10_000_000, .label = "  1ms" },
+    };
+    for (ms) |cfg| {
+        const r = try coordMobilizeLF(allocator, N, cfg.m, cfg.work, cfg.inject);
+        std.debug.print(
+            "    work={s}  A={d:>8.1}µs   B-FIFO={d:>9.1}µs   B-Priority={d:>7.1}µs\n",
+            .{
+                cfg.label,
+                @as(f64, @floatFromInt(r.a_lat_ns)) / 1e3,
+                @as(f64, @floatFromInt(r.b_fifo_lat_ns)) / 1e3,
+                @as(f64, @floatFromInt(r.b_pri_lat_ns)) / 1e3,
+            },
+        );
+    }
+}
+
 fn coordSchemeCompare(allocator: std.mem.Allocator) !void {
     const N: usize = 16;
 
@@ -1876,6 +2189,7 @@ pub fn main() !void {
     try hotTenantSplitSweep(allocator);
     try chainAtomicVsPrefixPeel(allocator);
     try coordSchemeCompare(allocator);
+    try coordSchemeCompareLockFree(allocator);
 
     std.debug.print(
         "\ncontended single-tenant reads (rove kvdirect shape, 200 gets/req)\n" ++
