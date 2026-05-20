@@ -204,6 +204,138 @@ pub const Overlay = struct {
     pub fn countLocked(self: *const Overlay) usize {
         return self.entries.count();
     }
+
+    /// Seal this Overlay into an immutable `Layer`. The layer takes
+    /// ownership of every key/value buffer by move — no clone, no
+    /// per-entry allocation. After this call, `self.entries` is
+    /// empty and `self.bytes` is zero; the Overlay can be reused for
+    /// the next batch of writes or `deinit`'d.
+    ///
+    /// Same locking discipline as `moveInto`: the caller serializes
+    /// access. Sealing an empty overlay is legal and produces an
+    /// empty layer (1 refcount, no entries).
+    ///
+    /// Phase 2a: type is introduced here; nothing in `manifest.zig`
+    /// produces one yet. Phase 2b onwards (chain → layer stack) is
+    /// where this seal is wired into `Txn.commit`.
+    ///
+    /// Panics on OOM allocating the layer header itself (same
+    /// recovery model as the rest of `Overlay`).
+    pub fn sealLocked(self: *Overlay, id: u64) *Layer {
+        const layer = self.allocator.create(Layer) catch
+            @panic("OOM in Overlay.sealLocked allocating Layer");
+        layer.* = .{
+            .allocator = self.allocator,
+            .id = id,
+            .entries = self.entries,
+            .bytes = self.bytes,
+            .refcount = std.atomic.Value(u32).init(1),
+        };
+        self.entries = .empty;
+        self.bytes = 0;
+        return layer;
+    }
+};
+
+/// Immutable, refcounted, per-round delta layer. Produced by
+/// `Overlay.sealLocked`; once sealed, the entries map never mutates,
+/// so `get` is lock-free.
+///
+/// Ownership model (Phase 2a sketch; Phase 2b/c/d wire it up):
+///
+///   * Each holder of a `*Layer` owns one refcount unit. Hand out a
+///     ref via `retain` (e.g. when a cursor pins a layer or a stack
+///     stores a pointer); drop it via `release`. The transition
+///     1 → 0 frees every key/value buffer and the Layer itself.
+///   * A long-lived cursor pins the layer alive — leaked cursor =
+///     leaked layer (see CLAUDE.md "oldest live cursor"). The
+///     `Txn.beginReadView` force-release-on-commit/rollback/drop
+///     discipline graduates from hygiene to load-bearing once cursors
+///     replace the hand-walked read path.
+///   * `id` is monotone within a tenant, assigned at seal time. In
+///     Phase 2c it doubles as the snapshot identity (the cursor
+///     position) and the cache key for per-layer content hashing.
+pub const Layer = struct {
+    allocator: std.mem.Allocator,
+    /// Monotone per-tenant layer id, assigned at seal time. Future
+    /// cursors record this as their snapshot anchor.
+    id: u64,
+    /// Frozen key→value/tombstone map, moved out of the source
+    /// `Overlay` at seal time. Never mutated after construction;
+    /// reads run without a lock.
+    entries: std.StringHashMapUnmanaged(OverlayEntry),
+    /// Sum of `key.len + value.len` for `.value` entries, plus
+    /// `key.len` for `.tombstone` entries — inherited from the
+    /// source overlay (see `Overlay.bytes`). Useful for cap
+    /// accounting and the future per-layer content hash.
+    bytes: usize,
+    /// Strong refcount. Starts at 1 (the seal call owns it). Atomic
+    /// so cursors / stack entries from different threads can retain
+    /// and release without external coordination.
+    refcount: std.atomic.Value(u32),
+
+    /// Look up `key` in this layer. Returns:
+    ///   * `null`           — key absent from this layer; caller
+    ///                        descends to the next layer below.
+    ///   * `.value(slice)`  — observed value (alias into layer memory;
+    ///                        valid for the lifetime of the held ref).
+    ///   * `.tombstone`     — key deleted in this layer; caller MUST
+    ///                        stop descending and return "not found".
+    /// Lock-free.
+    pub fn get(self: *const Layer, key: []const u8) ?OverlayEntry {
+        return self.entries.get(key);
+    }
+
+    /// Bump the refcount and return the layer pointer — convenient
+    /// for `const ref = layer.retain();` patterns. Safe to call from
+    /// any thread.
+    pub fn retain(self: *Layer) *Layer {
+        // Monotonic increment is fine here: the caller already holds
+        // a ref (otherwise this `*Layer` would be a use-after-free),
+        // so we are racing only against other holders' increments and
+        // their independent releases. The 1 → 0 transition is the
+        // only one with cross-thread ordering needs, and that is
+        // handled in `release`.
+        _ = self.refcount.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    /// Drop a refcount unit. On the 1 → 0 transition, frees every
+    /// key/value buffer, the entries map, and the Layer struct
+    /// itself. The pointer is invalid after this call.
+    pub fn release(self: *Layer) void {
+        // Release on the decrement publishes any prior writes (e.g.
+        // by holders that mutated structures referenced from the
+        // layer — none today, but cheap insurance); acquire-fence on
+        // the 1 → 0 transition pairs with all prior releases so the
+        // destructor observes the final state coherently.
+        const prev = self.refcount.fetchSub(1, .release);
+        if (prev != 1) return;
+        _ = self.refcount.load(.acquire);
+        var it = self.entries.iterator();
+        while (it.next()) |e| {
+            self.allocator.free(e.key_ptr.*);
+            switch (e.value_ptr.*) {
+                .value => |v| self.allocator.free(v),
+                .tombstone => {},
+            }
+        }
+        self.entries.deinit(self.allocator);
+        const alloc = self.allocator;
+        alloc.destroy(self);
+    }
+
+    /// True iff the layer carries no entries. Useful so callers can
+    /// skip empty layers without descending the stack — and so tests
+    /// can prove the empty-seal path.
+    pub fn isEmpty(self: *const Layer) bool {
+        return self.entries.count() == 0;
+    }
+
+    /// Entry count (values + tombstones combined). Test introspection.
+    pub fn count(self: *const Layer) usize {
+        return self.entries.count();
+    }
 };
 
 // -----------------------------------------------------------------------------
@@ -293,4 +425,119 @@ test "Overlay: many puts then clear (no leaks under GPA)" {
     try testing.expectEqual(@as(usize, 100), ov.countLocked());
     ov.clear();
     try testing.expectEqual(@as(usize, 0), ov.countLocked());
+}
+
+// -----------------------------------------------------------------------------
+// Layer tests (Phase 2a)
+// -----------------------------------------------------------------------------
+
+test "Layer: seal moves entries; source overlay becomes empty" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    ov.lock.lock();
+    ov.putLocked("a", "1");
+    ov.putLocked("b", "2");
+    ov.tombstoneLocked("c");
+    const before_bytes = ov.bytes;
+    const layer = ov.sealLocked(7);
+    ov.lock.unlock();
+    defer layer.release();
+
+    try testing.expectEqual(@as(u64, 7), layer.id);
+    try testing.expectEqual(@as(usize, 3), layer.count());
+    try testing.expectEqual(before_bytes, layer.bytes);
+    // Source overlay drained.
+    ov.lock.lock();
+    defer ov.lock.unlock();
+    try testing.expect(ov.isEmptyLocked());
+    try testing.expectEqual(@as(usize, 0), ov.bytes);
+}
+
+test "Layer: get returns value / tombstone / null" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    ov.lock.lock();
+    ov.putLocked("k", "v");
+    ov.tombstoneLocked("dead");
+    const layer = ov.sealLocked(1);
+    ov.lock.unlock();
+    defer layer.release();
+
+    const v = layer.get("k").?;
+    try testing.expectEqualStrings("v", v.value);
+
+    const t = layer.get("dead").?;
+    try testing.expect(t == .tombstone);
+
+    try testing.expect(layer.get("missing") == null);
+}
+
+test "Layer: empty seal produces empty layer" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    ov.lock.lock();
+    const layer = ov.sealLocked(42);
+    ov.lock.unlock();
+    defer layer.release();
+    try testing.expect(layer.isEmpty());
+    try testing.expectEqual(@as(u64, 42), layer.id);
+    try testing.expectEqual(@as(usize, 0), layer.bytes);
+}
+
+test "Layer: retain/release lifecycle frees on last drop" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    ov.lock.lock();
+    ov.putLocked("k", "v");
+    const layer = ov.sealLocked(1);
+    ov.lock.unlock();
+
+    // Two extra refs: simulate a stack entry + an outstanding cursor.
+    _ = layer.retain();
+    _ = layer.retain();
+    // Drop the original; layer still reachable through the other two
+    // refs. `get` must keep working — data is alive.
+    layer.release();
+    try testing.expectEqualStrings("v", layer.get("k").?.value);
+
+    layer.release();
+    // Last release frees the layer; the testing allocator catches any
+    // leak across the test's GPA tear-down.
+    layer.release();
+}
+
+test "Layer: byte accounting transfers from overlay" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    ov.lock.lock();
+    ov.putLocked("aaa", "1234"); // key=3 + val=4 = 7
+    ov.putLocked("bb", "55"); //    key=2 + val=2 = 4
+    ov.tombstoneLocked("tt"); //   key=2 + val=0 = 2
+    const expected: usize = 7 + 4 + 2;
+    try testing.expectEqual(expected, ov.bytes);
+    const layer = ov.sealLocked(0);
+    ov.lock.unlock();
+    defer layer.release();
+    try testing.expectEqual(expected, layer.bytes);
+}
+
+test "Layer: overlay reusable after seal (next round writes fresh)" {
+    // The intended Phase-2b cadence: seal → reuse Overlay for the next
+    // round's writes. Verify the source struct is in a clean state for
+    // a follow-up put.
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    ov.lock.lock();
+    ov.putLocked("k1", "v1");
+    const l1 = ov.sealLocked(1);
+    ov.putLocked("k2", "v2");
+    const l2 = ov.sealLocked(2);
+    ov.lock.unlock();
+    defer l1.release();
+    defer l2.release();
+
+    try testing.expectEqualStrings("v1", l1.get("k1").?.value);
+    try testing.expect(l1.get("k2") == null);
+    try testing.expectEqualStrings("v2", l2.get("k2").?.value);
+    try testing.expect(l2.get("k1") == null);
 }
