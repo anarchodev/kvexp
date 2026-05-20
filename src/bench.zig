@@ -350,7 +350,20 @@ const Committed = std.StringHashMapUnmanaged(u64);
 
 /// One intent: RMW the counter named `key` (read v, write v+1). tid =
 /// position in the bag = deterministic id/order.
-const OccIntent = struct { tid: usize, key: []const u8 };
+// `shard` is explicit (not derived from tid%k) so multi-tenant bags can
+// stamp the reservation table per-tenant rather than per-handler. `h`
+// = number of handler invocations packed into this intent: 1 = a plain
+// per-handler intent; >1 = a compound (per-tenant) intent that runs h
+// serial handler calls inside one tid. For the commutative counter-RMW
+// workload, h serial calls = cur+h with h × work_ns CPU; the demo's
+// final state is identical to running h separate per-handler intents in
+// the absence of cross-tenant collisions.
+const OccIntent = struct {
+    tid: usize,
+    key: []const u8,
+    shard: usize,
+    h: usize = 1,
+};
 
 /// Handler output: read-set + write-set (here both = {key}) and the
 /// buffered new value. Computed against the *frozen* round snapshot.
@@ -358,7 +371,7 @@ const OccOut = struct { key: []const u8, new_val: u64 };
 
 fn occExecute(committed: *const Committed, it: OccIntent) OccOut {
     const cur = committed.get(it.key) orelse 0; // read frozen snapshot
-    return .{ .key = it.key, .new_val = cur + 1 }; // write buffered, not applied
+    return .{ .key = it.key, .new_val = cur + it.h }; // h serial handler RMWs
 }
 
 /// The Aria-family rule, simplified for single-key RMW: walk the bag in
@@ -412,7 +425,7 @@ fn occDrainDemo(allocator: std.mem.Allocator) !void {
     const N: usize = 8;
     var bag0: std.ArrayListUnmanaged(OccIntent) = .empty;
     defer bag0.deinit(allocator);
-    for (0..N) |i| try bag0.append(allocator, .{ .tid = i, .key = "ctr" });
+    for (0..N) |i| try bag0.append(allocator, .{ .tid = i, .key = "ctr", .shard = 0, .h = 1 });
 
     // Reorder-only (WRONG): every intent reads the frozen 0, writes 1.
     {
@@ -483,7 +496,7 @@ fn occDrainDemo(allocator: std.mem.Allocator) !void {
         defer bag.deinit(allocator);
         for (0..N) |i| {
             const k = std.fmt.bufPrint(&keys[i], "ctr{d}", .{i}) catch unreachable;
-            try bag.append(allocator, .{ .tid = i, .key = k });
+            try bag.append(allocator, .{ .tid = i, .key = k, .shard = i, .h = 1 });
         }
         var survivors: std.ArrayListUnmanaged(usize) = .empty;
         defer survivors.deinit(allocator);
@@ -598,16 +611,17 @@ fn poolWorker(p: *Pool, idx: usize) void {
         var i = lo;
         while (i < hi) : (i += 1) {
             p.outs[i] = occExecute(p.frozen, p.bag[i]); // concurrent const reads
-            spin(p.work_ns);
-            const shard = p.bag[i].tid % p.k;
-            _ = @atomicRmw(u64, &p.wres[shard], .Min, p.bag[i].tid, .monotonic);
+            // h handler invocations within this intent (h=1 = plain;
+            // h>1 = compound). One reservation stamp regardless of h.
+            var s: usize = 0;
+            while (s < p.bag[i].h) : (s += 1) spin(p.work_ns);
+            _ = @atomicRmw(u64, &p.wres[p.bag[i].shard], .Min, p.bag[i].tid, .monotonic);
         }
         p.bar.wait(&sense); // B2 — all reservations stamped
 
         i = lo;
         while (i < hi) : (i += 1) {
-            const shard = p.bag[i].tid % p.k;
-            p.commit[i] = (@atomicLoad(u64, &p.wres[shard], .monotonic) == p.bag[i].tid);
+            p.commit[i] = (@atomicLoad(u64, &p.wres[p.bag[i].shard], .monotonic) == p.bag[i].tid);
         }
         p.bar.wait(&sense); // B3 — all decisions done; coordinator seals
     }
@@ -628,9 +642,11 @@ const DrainResult = struct { wall_ns: u64, rounds: usize, execs: usize };
 // back only when a round is too conflict-heavy. The *mechanism* (a
 // deterministic per-round abort-rate gate) is faithful; the *value* is
 // empirical/workload-tuned, exactly as the Aria paper states.
-fn drainParallel(
+// Runs the parallel drain over a pre-built bag. Extracted so multi-tenant
+// (compound vs split) bags share the same pool + reservation machinery.
+fn runDrainBag(
     allocator: std.mem.Allocator,
-    n: usize,
+    initial_bag: []const OccIntent,
     k: usize,
     threads: usize,
     work_ns: u64,
@@ -639,16 +655,16 @@ fn drainParallel(
     var c: Committed = .empty;
     defer c.deinit(allocator);
 
-    const keys = try allocator.alloc([8]u8, n);
-    defer allocator.free(keys);
     var bag: std.ArrayListUnmanaged(OccIntent) = .empty;
     defer bag.deinit(allocator);
     var nextbag: std.ArrayListUnmanaged(OccIntent) = .empty;
     defer nextbag.deinit(allocator);
-    for (0..n) |i| {
-        const key = std.fmt.bufPrint(&keys[i], "c{d}", .{i % k}) catch unreachable;
-        try bag.append(allocator, .{ .tid = i, .key = key });
-    }
+    try bag.appendSlice(allocator, initial_bag);
+
+    // Expected total = sum of h across the bag; the assertion uses this
+    // so multi-tenant compound (h>1) still validates as serializable.
+    var expected_sum: u64 = 0;
+    for (initial_bag) |it| expected_sum += it.h;
 
     const wres = try allocator.alloc(u64, k);
     defer allocator.free(wres);
@@ -714,7 +730,9 @@ fn drainParallel(
             }.lt);
             for (nextbag.items) |it| {
                 const o = occExecute(&c, it);
-                spin(work_ns); // handler pays the same CPU in fallback
+                // handler pays the same CPU in fallback (h invocations).
+                var s: usize = 0;
+                while (s < it.h) : (s += 1) spin(work_ns);
                 c.put(allocator, o.key, o.new_val) catch @panic("OOM");
             }
             execs += nextbag.items.len;
@@ -732,9 +750,100 @@ fn drainParallel(
     var sum: u64 = 0;
     var vit = c.valueIterator();
     while (vit.next()) |v| sum += v.*;
-    if (sum != n) std.debug.panic("drain not serializable: sum={d} want={d}", .{ sum, n });
+    if (sum != expected_sum) std.debug.panic("drain not serializable: sum={d} want={d}", .{ sum, expected_sum });
 
     return .{ .wall_ns = timer.read() - start, .rounds = rounds, .execs = execs };
+}
+
+// Thin wrapper that builds the single-tenant K-sharded bag and runs the
+// drain. Preserves the prior callsite ergonomics for the contention
+// sweep + fallback compare (which are single-tenant).
+fn drainParallel(
+    allocator: std.mem.Allocator,
+    n: usize,
+    k: usize,
+    threads: usize,
+    work_ns: u64,
+    fb_threshold: f64,
+) !DrainResult {
+    const keys = try allocator.alloc([8]u8, n);
+    defer allocator.free(keys);
+    var bag: std.ArrayListUnmanaged(OccIntent) = .empty;
+    defer bag.deinit(allocator);
+    for (0..n) |i| {
+        const key = std.fmt.bufPrint(&keys[i], "c{d}", .{i % k}) catch unreachable;
+        try bag.append(allocator, .{ .tid = i, .key = key, .shard = i % k, .h = 1 });
+    }
+    return runDrainBag(allocator, bag.items, k, threads, work_ns, fb_threshold);
+}
+
+// Multi-tenant split vs compound — what the user's intuition predicts.
+// T tenants × H handlers per tenant; cross-tenant keys disjoint by
+// construction. Split: T*H intents (one per handler) sharing only their
+// own tenant's shard → high intra-tenant collision. Compound: T intents
+// (one per tenant, h=H) → zero conflict, drain in 1 round, parallelism
+// is across tenants.
+fn multiTenantCompoundCompare(allocator: std.mem.Allocator) !void {
+    const T: usize = 16;
+    const H: usize = 8;
+    const W: usize = 16;
+    const WORK_NS: u64 = 1_000_000; // 1ms CPU/handler
+
+    // Stable key storage + the actual key slices returned by bufPrint.
+    const key_bufs = try allocator.alloc([8]u8, T);
+    defer allocator.free(key_bufs);
+    const key_slices = try allocator.alloc([]const u8, T);
+    defer allocator.free(key_slices);
+    for (0..T) |i| key_slices[i] = std.fmt.bufPrint(&key_bufs[i], "t{d}/c0", .{i}) catch unreachable;
+
+    // Split: T*H intents; tenant_id = tid / H; shard = tenant_id.
+    var split_bag: std.ArrayListUnmanaged(OccIntent) = .empty;
+    defer split_bag.deinit(allocator);
+    for (0..(T * H)) |i| {
+        const tenant = i / H;
+        try split_bag.append(allocator, .{
+            .tid = i,
+            .key = key_slices[tenant],
+            .shard = tenant,
+            .h = 1,
+        });
+    }
+
+    // Compound: T intents; one per tenant; h = H (serial savepoint-style).
+    var compound_bag: std.ArrayListUnmanaged(OccIntent) = .empty;
+    defer compound_bag.deinit(allocator);
+    for (0..T) |tenant| {
+        try compound_bag.append(allocator, .{
+            .tid = tenant,
+            .key = key_slices[tenant],
+            .shard = tenant,
+            .h = H,
+        });
+    }
+
+    // fb_threshold = 1.0 (pure parallel-OCC, no fallback) — to show the
+    // compound case wins purely on conflict structure, not on Aria's gate.
+    const sp = try runDrainBag(allocator, split_bag.items, T, W, WORK_NS, 1.0);
+    const cp = try runDrainBag(allocator, compound_bag.items, T, W, WORK_NS, 1.0);
+
+    const total: usize = T * H;
+    const sp_rps = @as(f64, @floatFromInt(total)) * 1e9 / @as(f64, @floatFromInt(sp.wall_ns));
+    const cp_rps = @as(f64, @floatFromInt(total)) * 1e9 / @as(f64, @floatFromInt(cp.wall_ns));
+
+    std.debug.print(
+        "\nmulti-tenant: split-per-handler vs compound-per-tenant  (T={d}, H={d}, W={d}, work={d}µs)\n" ++
+            "  cross-tenant keys disjoint by construction; compound = 1 tid per tenant, h=H serial savepoints\n" ++
+            "==============================================================\n" ++
+            "  split    {d:>7.2}ms  rounds={d:>3}  execs={d:>5}  {d:>9.1} req/s\n" ++
+            "  compound {d:>7.2}ms  rounds={d:>3}  execs={d:>5}  {d:>9.1} req/s  ({d:.1}× faster, {d:.1}× less work)\n",
+        .{
+            T, H, W,                            WORK_NS / 1000,
+            @as(f64, @floatFromInt(sp.wall_ns)) / 1e6, sp.rounds, sp.execs, sp_rps,
+            @as(f64, @floatFromInt(cp.wall_ns)) / 1e6, cp.rounds, cp.execs, cp_rps,
+            @as(f64, @floatFromInt(sp.wall_ns)) / @as(f64, @floatFromInt(cp.wall_ns)),
+            @as(f64, @floatFromInt(sp.execs)) / @as(f64, @floatFromInt(cp.execs)),
+        },
+    );
 }
 
 fn occContentionSweep(allocator: std.mem.Allocator) !void {
@@ -1244,6 +1353,7 @@ pub fn main() !void {
     try occDrainDemo(allocator);
     try occContentionSweep(allocator);
     try occFallbackCompare(allocator);
+    try multiTenantCompoundCompare(allocator);
 
     std.debug.print(
         "\ncontended single-tenant reads (rove kvdirect shape, 200 gets/req)\n" ++
