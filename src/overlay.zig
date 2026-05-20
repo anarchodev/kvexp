@@ -50,6 +50,150 @@ pub const OverlayEntry = union(enum) {
     tombstone,
 };
 
+/// Magic at byte 0 of a serialized Layer blob. Bytes on disk are
+/// 0x52 0x41 0x59 0x4C ("RAYL" — kvexp Layer blob, in
+/// little-endian order). Used by `deserializeLayer` to refuse
+/// non-blob inputs early.
+pub const LAYER_BLOB_MAGIC: u32 = 0x4C594152;
+
+/// Current version of the Layer blob encoding. Bumped only when
+/// the on-disk format changes; the matching `deserializeLayer`
+/// refuses unknown versions so old blobs can be migrated
+/// deliberately rather than silently mis-decoded.
+pub const LAYER_BLOB_VERSION: u8 = 1;
+
+/// Fixed-size pieces of the Layer blob format (Phase 2e.B).
+/// Header = magic(4) + version(1) + layer_id(8) + entry_count(4) +
+/// total_bytes(8) = 25 bytes. Trailer = SHA-256 digest = 32 bytes.
+const LAYER_BLOB_HEADER_SIZE: usize = 25;
+const LAYER_BLOB_TRAILER_SIZE: usize = 32;
+
+/// Errors specific to Layer blob parse / validate.
+pub const LayerBlobError = error{
+    /// Blob is shorter than the minimum header+trailer (25 + 32 = 57
+    /// bytes), OR a length field claims more bytes than remain, OR
+    /// the parse finished with bytes still unread.
+    LayerBlobTruncated,
+    /// First 4 bytes don't match `LAYER_BLOB_MAGIC`.
+    LayerBlobBadMagic,
+    /// Version byte is not `LAYER_BLOB_VERSION`. Refuse rather than
+    /// silently try to parse — encoding-format migrations should be
+    /// deliberate.
+    LayerBlobUnsupportedVersion,
+    /// Entry tag byte was something other than 0 (.value) or 1
+    /// (.tombstone).
+    LayerBlobBadTag,
+    /// Trailing SHA-256 doesn't match the recomputed hash of
+    /// header+entries — bit-rot, truncation, or in-flight corruption.
+    LayerBlobCorrupt,
+};
+
+/// Parse a Layer blob produced by `Layer.serialize` back into a
+/// fresh Layer. The returned Layer has refcount 1 (caller owns one
+/// ref) and an `id` taken from the blob's header.
+///
+/// Validates: magic, version, length consistency, entry-tag values,
+/// trailing SHA-256. Refuses on any mismatch with a `LayerBlobError`
+/// — never partially populates a Layer on failure.
+///
+/// Caller passes the allocator that will own the new Layer's key /
+/// value buffers (these are duped from the blob slice, so the blob
+/// can be freed immediately after this returns).
+pub fn deserializeLayer(allocator: std.mem.Allocator, blob: []const u8) (LayerBlobError || std.mem.Allocator.Error)!*Layer {
+    if (blob.len < LAYER_BLOB_HEADER_SIZE + LAYER_BLOB_TRAILER_SIZE)
+        return error.LayerBlobTruncated;
+
+    var pos: usize = 0;
+    const magic = std.mem.readInt(u32, blob[pos..][0..4], .little);
+    if (magic != LAYER_BLOB_MAGIC) return error.LayerBlobBadMagic;
+    pos += 4;
+    const version = blob[pos];
+    if (version != LAYER_BLOB_VERSION) return error.LayerBlobUnsupportedVersion;
+    pos += 1;
+    const layer_id = std.mem.readInt(u64, blob[pos..][0..8], .little);
+    pos += 8;
+    const entry_count = std.mem.readInt(u32, blob[pos..][0..4], .little);
+    pos += 4;
+    const total_bytes = std.mem.readInt(u64, blob[pos..][0..8], .little);
+    pos += 8;
+    std.debug.assert(pos == LAYER_BLOB_HEADER_SIZE);
+
+    const entries_end = blob.len - LAYER_BLOB_TRAILER_SIZE;
+    if (pos > entries_end) return error.LayerBlobTruncated;
+
+    // Build the new Layer's entries map. Errdefer cleans up every
+    // key/value buffer cloned so far if anything fails partway
+    // through.
+    var entries: std.StringHashMapUnmanaged(OverlayEntry) = .empty;
+    var bytes_seen: usize = 0;
+    errdefer {
+        var it = entries.iterator();
+        while (it.next()) |e| {
+            allocator.free(e.key_ptr.*);
+            switch (e.value_ptr.*) {
+                .value => |v| allocator.free(v),
+                .tombstone => {},
+            }
+        }
+        entries.deinit(allocator);
+    }
+
+    var i: u32 = 0;
+    while (i < entry_count) : (i += 1) {
+        if (pos + 4 > entries_end) return error.LayerBlobTruncated;
+        const key_len = std.mem.readInt(u32, blob[pos..][0..4], .little);
+        pos += 4;
+        if (pos + key_len > entries_end) return error.LayerBlobTruncated;
+        const key_src = blob[pos..][0..key_len];
+        pos += key_len;
+        if (pos + 1 + 4 > entries_end) return error.LayerBlobTruncated;
+        const tag = blob[pos];
+        pos += 1;
+        const val_len = std.mem.readInt(u32, blob[pos..][0..4], .little);
+        pos += 4;
+        const key_dup = try allocator.dupe(u8, key_src);
+        errdefer allocator.free(key_dup);
+        switch (tag) {
+            0 => {
+                if (pos + val_len > entries_end) return error.LayerBlobTruncated;
+                const val_src = blob[pos..][0..val_len];
+                pos += val_len;
+                const val_dup = try allocator.dupe(u8, val_src);
+                errdefer allocator.free(val_dup);
+                try entries.put(allocator, key_dup, .{ .value = val_dup });
+                bytes_seen += key_len + val_len;
+            },
+            1 => {
+                if (val_len != 0) return error.LayerBlobCorrupt; // tombstones must have len=0
+                try entries.put(allocator, key_dup, .tombstone);
+                bytes_seen += key_len;
+            },
+            else => return error.LayerBlobBadTag,
+        }
+    }
+    if (pos != entries_end) return error.LayerBlobTruncated;
+    if (bytes_seen != total_bytes) return error.LayerBlobCorrupt;
+
+    // Verify trailer: SHA-256(header || entries).
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    sha.update(blob[0..entries_end]);
+    var computed_trailer: [32]u8 = undefined;
+    sha.final(&computed_trailer);
+    const stored_trailer = blob[entries_end..][0..32];
+    if (!std.mem.eql(u8, &computed_trailer, stored_trailer))
+        return error.LayerBlobCorrupt;
+
+    const layer = try allocator.create(Layer);
+    layer.* = .{
+        .allocator = allocator,
+        .id = layer_id,
+        .entries = entries,
+        .bytes = total_bytes,
+        .refcount = std.atomic.Value(u32).init(1),
+    };
+    return layer;
+}
+
 pub const Overlay = struct {
     allocator: std.mem.Allocator,
     entries: std.StringHashMapUnmanaged(OverlayEntry) = .empty,
@@ -381,6 +525,118 @@ pub const Layer = struct {
         self.hash_value = self.computeHashImmediate();
         self.hash_ready = true;
         return self.hash_value;
+    }
+
+    /// Serialize this Layer into a self-contained blob (Phase 2e.B).
+    /// The blob is deterministic — two Layers with identical entries
+    /// produce byte-identical blobs (same canonical sort + encoding
+    /// as `hash`, plus a fixed header and trailing integrity digest).
+    /// Round-trips via `deserializeLayer`.
+    ///
+    /// Format:
+    ///
+    ///     Header (25 bytes):
+    ///         u32  LAYER_BLOB_MAGIC      (little-endian)
+    ///         u8   LAYER_BLOB_VERSION
+    ///         u64  layer_id              (little-endian)
+    ///         u32  entry_count           (little-endian)
+    ///         u64  total_bytes           (sum of key+val sizes; sanity)
+    ///
+    ///     Entries (sorted by key, std.mem.lessThan(u8, …)):
+    ///         u32  key.len  (little-endian)
+    ///         u8…  key
+    ///         u8   tag                   (0 = .value, 1 = .tombstone)
+    ///         u32  val.len  (little-endian; 0 for tombstones)
+    ///         u8…  val                   (empty for tombstones)
+    ///
+    ///     Trailer (32 bytes):
+    ///         [32]u8  SHA-256(header || entries)   — blob integrity
+    ///
+    /// The trailing hash is distinct from `Layer.hash()`: the latter
+    /// covers only the canonical entries (so two Layers with same
+    /// content but different ids share a content hash); the trailer
+    /// covers header+entries (so any bit-rot — including a flipped
+    /// layer_id — is caught on deserialize).
+    ///
+    /// Caller owns the returned slice; free with the same allocator.
+    /// Panics on OOM (same recovery model as the rest of Layer).
+    pub fn serialize(self: *const Layer, allocator: std.mem.Allocator) ![]u8 {
+        const n = self.entries.count();
+        // Total entry bytes: 9 per entry (u32 key.len + u8 tag + u32
+        // val.len) + sum(key.len + val.len). `self.bytes` already
+        // tracks the latter exactly (tombstones contribute only
+        // key.len, which matches — they emit zero value bytes here).
+        const entries_bytes: usize = 9 * n + self.bytes;
+        const total_size: usize = LAYER_BLOB_HEADER_SIZE + entries_bytes + LAYER_BLOB_TRAILER_SIZE;
+
+        const blob = try allocator.alloc(u8, total_size);
+        errdefer allocator.free(blob);
+
+        // Write header.
+        var pos: usize = 0;
+        std.mem.writeInt(u32, blob[pos..][0..4], LAYER_BLOB_MAGIC, .little);
+        pos += 4;
+        blob[pos] = LAYER_BLOB_VERSION;
+        pos += 1;
+        std.mem.writeInt(u64, blob[pos..][0..8], self.id, .little);
+        pos += 8;
+        std.mem.writeInt(u32, blob[pos..][0..4], @intCast(n), .little);
+        pos += 4;
+        std.mem.writeInt(u64, blob[pos..][0..8], self.bytes, .little);
+        pos += 8;
+        std.debug.assert(pos == LAYER_BLOB_HEADER_SIZE);
+
+        if (n > 0) {
+            // Same sort + canonical encoding as `computeHashImmediate`.
+            const SortItem = struct {
+                key: []const u8,
+                entry: OverlayEntry,
+            };
+            const sorted = try allocator.alloc(SortItem, n);
+            defer allocator.free(sorted);
+            var i: usize = 0;
+            var it = self.entries.iterator();
+            while (it.next()) |e| : (i += 1) {
+                sorted[i] = .{ .key = e.key_ptr.*, .entry = e.value_ptr.* };
+            }
+            const lessThan = struct {
+                fn lt(_: void, a: SortItem, b: SortItem) bool {
+                    return std.mem.lessThan(u8, a.key, b.key);
+                }
+            }.lt;
+            std.mem.sort(SortItem, sorted, {}, lessThan);
+
+            for (sorted) |si| {
+                std.mem.writeInt(u32, blob[pos..][0..4], @intCast(si.key.len), .little);
+                pos += 4;
+                @memcpy(blob[pos..][0..si.key.len], si.key);
+                pos += si.key.len;
+                switch (si.entry) {
+                    .value => |v| {
+                        blob[pos] = 0; // tag = .value
+                        pos += 1;
+                        std.mem.writeInt(u32, blob[pos..][0..4], @intCast(v.len), .little);
+                        pos += 4;
+                        @memcpy(blob[pos..][0..v.len], v);
+                        pos += v.len;
+                    },
+                    .tombstone => {
+                        blob[pos] = 1; // tag = .tombstone
+                        pos += 1;
+                        std.mem.writeInt(u32, blob[pos..][0..4], 0, .little);
+                        pos += 4;
+                    },
+                }
+            }
+        }
+        std.debug.assert(pos == LAYER_BLOB_HEADER_SIZE + entries_bytes);
+
+        // Trailer: SHA-256(header || entries).
+        var sha = std.crypto.hash.sha2.Sha256.init(.{});
+        sha.update(blob[0..pos]);
+        sha.final(blob[pos..][0..32]);
+
+        return blob;
     }
 
     /// Same computation as `hash`, but without the lock and without
@@ -836,6 +1092,239 @@ test "Layer.hash: tombstone and empty-value writes differ in the digest" {
     defer lv.release();
 
     try testing.expect(!std.mem.eql(u8, &lt.hash(), &lv.hash()));
+}
+
+// ── Phase 2e.B: Layer.serialize / deserializeLayer ────────────────────
+
+fn sealHelper(ov: *Overlay, id: u64) *Layer {
+    ov.lock.lock();
+    defer ov.lock.unlock();
+    return ov.sealLocked(id);
+}
+
+test "Layer.serialize: empty layer round-trips; deserialized hash matches" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    const layer = sealHelper(&ov, 7);
+    defer layer.release();
+
+    const blob = try layer.serialize(testing.allocator);
+    defer testing.allocator.free(blob);
+
+    const round = try deserializeLayer(testing.allocator, blob);
+    defer round.release();
+
+    try testing.expectEqual(@as(u64, 7), round.id);
+    try testing.expectEqual(@as(usize, 0), round.count());
+    try testing.expectEqual(@as(usize, 0), round.bytes);
+    try testing.expectEqualSlices(u8, &layer.hash(), &round.hash());
+}
+
+test "Layer.serialize: mixed put + tombstone round-trips with byte-identical hash" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    ov.lock.lock();
+    ov.putLocked("a", "1");
+    ov.putLocked("bb", "22");
+    ov.tombstoneLocked("c");
+    ov.putLocked("dd", "");
+    const layer = ov.sealLocked(42);
+    ov.lock.unlock();
+    defer layer.release();
+
+    const blob = try layer.serialize(testing.allocator);
+    defer testing.allocator.free(blob);
+
+    const round = try deserializeLayer(testing.allocator, blob);
+    defer round.release();
+
+    try testing.expectEqual(@as(u64, 42), round.id);
+    try testing.expectEqual(@as(usize, 4), round.count());
+    try testing.expectEqual(layer.bytes, round.bytes);
+
+    // Each entry preserved with the right shape.
+    try testing.expectEqualStrings("1", round.get("a").?.value);
+    try testing.expectEqualStrings("22", round.get("bb").?.value);
+    try testing.expect(round.get("c").? == .tombstone);
+    try testing.expectEqualStrings("", round.get("dd").?.value);
+
+    // Content hash survives the round trip.
+    try testing.expectEqualSlices(u8, &layer.hash(), &round.hash());
+}
+
+test "Layer.serialize: byte-deterministic across insertion orders" {
+    var a = Overlay.init(testing.allocator);
+    defer a.deinit();
+    a.lock.lock();
+    a.putLocked("k1", "v1");
+    a.putLocked("k2", "v2");
+    a.tombstoneLocked("k3");
+    const la = a.sealLocked(0);
+    a.lock.unlock();
+    defer la.release();
+
+    var b = Overlay.init(testing.allocator);
+    defer b.deinit();
+    b.lock.lock();
+    b.tombstoneLocked("k3");
+    b.putLocked("k2", "v2");
+    b.putLocked("k1", "v1");
+    const lb = b.sealLocked(0);
+    b.lock.unlock();
+    defer lb.release();
+
+    const blob_a = try la.serialize(testing.allocator);
+    defer testing.allocator.free(blob_a);
+    const blob_b = try lb.serialize(testing.allocator);
+    defer testing.allocator.free(blob_b);
+    try testing.expectEqualSlices(u8, blob_a, blob_b);
+}
+
+test "Layer.serialize: header magic + version are at known offsets" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    const layer = sealHelper(&ov, 0);
+    defer layer.release();
+
+    const blob = try layer.serialize(testing.allocator);
+    defer testing.allocator.free(blob);
+
+    try testing.expectEqual(LAYER_BLOB_MAGIC, std.mem.readInt(u32, blob[0..4], .little));
+    try testing.expectEqual(LAYER_BLOB_VERSION, blob[4]);
+}
+
+test "deserializeLayer: rejects truncated blob" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    const layer = sealHelper(&ov, 0);
+    defer layer.release();
+    const blob = try layer.serialize(testing.allocator);
+    defer testing.allocator.free(blob);
+
+    // Truncate to one byte short of the header+trailer minimum.
+    const short = blob[0 .. blob.len - 1];
+    try testing.expectError(error.LayerBlobTruncated, deserializeLayer(testing.allocator, short));
+}
+
+test "deserializeLayer: rejects wrong magic" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    const layer = sealHelper(&ov, 0);
+    defer layer.release();
+    const blob = try layer.serialize(testing.allocator);
+    defer testing.allocator.free(blob);
+
+    const tampered = try testing.allocator.dupe(u8, blob);
+    defer testing.allocator.free(tampered);
+    tampered[0] ^= 0xFF;
+    try testing.expectError(error.LayerBlobBadMagic, deserializeLayer(testing.allocator, tampered));
+}
+
+test "deserializeLayer: rejects unknown version" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    const layer = sealHelper(&ov, 0);
+    defer layer.release();
+    const blob = try layer.serialize(testing.allocator);
+    defer testing.allocator.free(blob);
+
+    const tampered = try testing.allocator.dupe(u8, blob);
+    defer testing.allocator.free(tampered);
+    tampered[4] = 99; // version byte
+    try testing.expectError(error.LayerBlobUnsupportedVersion, deserializeLayer(testing.allocator, tampered));
+}
+
+test "deserializeLayer: rejects bit-flipped entry bytes via trailing hash" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    ov.lock.lock();
+    ov.putLocked("k", "v");
+    const layer = ov.sealLocked(0);
+    ov.lock.unlock();
+    defer layer.release();
+
+    const blob = try layer.serialize(testing.allocator);
+    defer testing.allocator.free(blob);
+
+    // Flip one byte in the middle of the entry region (past header,
+    // before trailer). Tampering this byte either changes the key/
+    // value bytes (caught by trailer hash) or a length field
+    // (caught by structural validation).
+    const tampered = try testing.allocator.dupe(u8, blob);
+    defer testing.allocator.free(tampered);
+    // The value 'v' lives somewhere in the body. Targeting a content
+    // byte: header(25) + u32(key.len)(4) + key("k")(1) + tag(1) +
+    // u32(val.len)(4) = 35, so byte 35 is the start of "v".
+    tampered[35] ^= 0xFF;
+    try testing.expectError(error.LayerBlobCorrupt, deserializeLayer(testing.allocator, tampered));
+}
+
+test "deserializeLayer: rejects bit-flipped header (layer_id) via trailing hash" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    const layer = sealHelper(&ov, 7);
+    defer layer.release();
+
+    const blob = try layer.serialize(testing.allocator);
+    defer testing.allocator.free(blob);
+
+    // Flip a byte inside the layer_id field of the header. Content
+    // hash unchanged, but the trailer (which covers the header) is
+    // now inconsistent.
+    const tampered = try testing.allocator.dupe(u8, blob);
+    defer testing.allocator.free(tampered);
+    tampered[5] ^= 0xFF; // first byte of the layer_id field
+    try testing.expectError(error.LayerBlobCorrupt, deserializeLayer(testing.allocator, tampered));
+}
+
+test "deserializeLayer: rejects an invalid entry tag" {
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    ov.lock.lock();
+    ov.putLocked("k", "v");
+    const layer = ov.sealLocked(0);
+    ov.lock.unlock();
+    defer layer.release();
+
+    const blob = try layer.serialize(testing.allocator);
+    defer testing.allocator.free(blob);
+
+    // Locate the tag byte: header(25) + u32 key.len(4) + "k"(1) = 30.
+    // Set it to 7 (neither .value nor .tombstone) AND rebuild the
+    // trailer so the structural error fires before the hash check.
+    const tampered = try testing.allocator.dupe(u8, blob);
+    defer testing.allocator.free(tampered);
+    tampered[30] = 7;
+    const entries_end = tampered.len - LAYER_BLOB_TRAILER_SIZE;
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    sha.update(tampered[0..entries_end]);
+    sha.final(tampered[entries_end..][0..32]);
+    try testing.expectError(error.LayerBlobBadTag, deserializeLayer(testing.allocator, tampered));
+}
+
+test "Layer.serialize → deserialize: content hash on the new Layer matches the original" {
+    // Belt-and-braces: even after a full round trip through bytes,
+    // the lazily-computed content hash on the new Layer must equal
+    // the original's. Pins the "Layer.hash is a pure function of
+    // entries (not of identity / refcount / mutex state)" invariant.
+    var ov = Overlay.init(testing.allocator);
+    defer ov.deinit();
+    ov.lock.lock();
+    ov.putLocked("aa", "11");
+    ov.putLocked("bb", "22");
+    ov.tombstoneLocked("zz");
+    const layer = ov.sealLocked(123);
+    ov.lock.unlock();
+    defer layer.release();
+
+    const original_hash = layer.hash();
+
+    const blob = try layer.serialize(testing.allocator);
+    defer testing.allocator.free(blob);
+    const round = try deserializeLayer(testing.allocator, blob);
+    defer round.release();
+
+    try testing.expectEqualSlices(u8, &original_hash, &round.hash());
 }
 
 test "Layer.hash: different content produces different digests" {
