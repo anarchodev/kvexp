@@ -1149,3 +1149,179 @@ back-of-envelope predicted (≈ 0% sync cost). Three reasons surfaced:
 - **Production at scale (300k tps, 10k tenants):** not measured. The numbers
   here scale plausibly, but the integration with real io_uring + HTTP parse +
   raft + LMDB has its own bottlenecks not captured by the substrate bench.
+
+## Threading architecture: end-to-end synthesis
+
+Pulling the layers together. The architecture is **N persistent worker threads**
+(N ≈ cores). Each owns its own piece of the stack — I/O, queues, conn state,
+optional OCC participation — and runs an independent event loop. Cross-worker
+coordination exists but is structurally rare.
+
+### What each worker owns
+
+- **Its own io_uring instance** with SQPOLL, multi-shot accept, multi-shot
+  recv with buffer ring, `IOSQE_CQE_SKIP_SUCCESS` on sends.
+- **Its own listen socket** bound to the same port via `SO_REUSEPORT`. Kernel
+  BPF-hashes incoming TCP 4-tuples → distributes connections across the N
+  listen sockets.
+- **An array-slab connection table** indexed by slot, no hashmap on the hot
+  path.
+- **N − 1 inbound SPSC queues** (one per *other* worker — places where they
+  push work destined for me).
+- **N − 1 outbound SPSC queues** (one per *other* worker — where I push
+  responses for them).
+
+The worker thread runs a single event loop, never blocks, holds no mutex on
+the steady-state hot path.
+
+### How a request flows — the common path
+
+1. **Client opens TCP**. Kernel SO_REUSEPORT-routes the SYN to one of the
+   N listen sockets via 4-tuple hash.
+2. **Worker A's multi-shot accept CQE fires** — A now owns the new fd.
+3. **(Sticky tenant routing, Phase 4 production target)**: A does the TLS
+   handshake, parses SNI → `tenant_id`. If `hash(tenant) % N != A`, hand the
+   fd to the home worker via `IORING_OP_MSG_RING`. After this, the
+   connection lives on the home worker for its lifetime.
+4. **Worker submits multi-shot recv** on the connection — kernel delivers
+   buffers from its buffer ring as data arrives, many CQEs per SQE.
+5. **Request bytes arrive → CQE** → worker parses → identifies the tenant's
+   tick batch.
+6. **Worker runs the tenant's compound**: one tid wrapping all the tenant's
+   pending handler invocations, executed serially with savepoint-per-handler
+   rollback semantics. Reads via cursor over the layer stack; writes
+   accumulate in a WriteBuffer; buffer seals into one immutable delta layer;
+   layer splices at the speculative tip; raft commit blesses it.
+7. **Worker submits send** on the same connection (`IOSQE_CQE_SKIP_SUCCESS`
+   suppresses the CQE on success — halves CQE traffic per request).
+
+**This whole path is one worker, one thread, no cross-worker hops, no locks,
+no synchronization.** The OCC machinery doesn't run — one compound = one tid
+= nothing to resolve.
+
+### When the OCC machinery kicks in — the rare split path
+
+If a single tenant becomes hot enough (`n_handlers ≥ W AND K_intra ≥ W AND
+T_active < W`), the leader's bag-builder logs a **split decision**.
+
+At apply time on every replica:
+
+1. The home worker emits a typed **split-marker** to the *front* of every
+   worker's inbound queue (the bench's B-Priority signaling — chosen because
+   per-iteration global barriers amplify worker-variance into wall time).
+2. Each worker finishes its currently-in-flight compound. Mobilization
+   latency is bounded by one compound's CPU time (a few ms typically).
+3. Workers dequeue the marker and **rendezvous at a sense-reversing spin
+   barrier**.
+4. Inside the barrier: parallel execute against frozen snapshot →
+   **lock-free atomic-min stamps** into the per-shard reservation table →
+   parallel decide (each worker reads its own intents' reservations) →
+   optional cascade-within-chain aborts → **Aria-faithful gate** on
+   round-abort fraction; if tripped, fallback to deterministic-locking
+   serial pass over the conflicting subset → seal survivors into a layer.
+5. Workers exit, **return to independent queue-draining loops**.
+
+During a split, other tenants' work waits — bounded jitter, no quadratic
+work amplification (the gate guarantees ≤ 2N execs for an N-way conflict).
+
+### The two concurrency axes — orthogonal, same threads
+
+| axis | when | mechanism |
+|---|---|---|
+| **Cross-drain** (the common case) | many tenants, compounds running concurrently on their home workers | N workers, independent event loops, no shared state per drain |
+| **Intra-drain** (the rare split) | one hot tenant, parallel handlers across all N workers | spin barrier + lock-free reservation table + Aria gate |
+
+Both use the *same N threads*. There is no separate "Aria pool" — the
+workers ARE the Aria pool when needed, dissolving back to independent event
+loops afterward.
+
+### Why B-Priority instead of a per-iteration barrier
+
+We measured both. A per-iteration global barrier (Scheme A) costs ~2–26% on
+a clean system at 1ms work, exploding to ~100× under contention, because
+*every iteration* forces all workers to wait for the slowest one — worker-
+variance compounds into wall time. The in-band marker (Scheme B-Priority)
+costs essentially zero in steady state (workers just process their queues)
+and gives bounded mobilization when a split fires (~one in-flight compound's
+latency to dequeue the marker).
+
+The OCC spin barrier *is* still used **inside** a split drain — but only
+there, and only briefly. Variance amplification doesn't matter at that
+granularity because the drain is itself bounded (≤ N rounds for N intents,
+smallest-tid always commits).
+
+### Why sharded SPSC queues, not MPSC
+
+The cross-worker routing (when sticky routing fails, or when the leader
+signals a split) goes through per-worker queues. We benched three options:
+
+| primitive | 1 producer | 16 producers | notes |
+|---|---|---|---|
+| mutex+condvar MPSC | 31 Mops/s | 7.5 Mops/s | degrades under contention |
+| Vyukov lock-free MPSC | 16 Mops/s | 4 Mops/s | more atomic ops than mutex uncontended |
+| **sharded SPSC** | **69 Mops/s** | **34 Mops/s** | no producer contention, partitioned |
+
+Sharded SPSC wins by 4–8× because each producer has its own SPSC ring —
+zero contention with other producers. Memory cost is N² rings (256 at
+N=16), trivial. At 34 Mops/s with 16 producers it's ~100× the architecture's
+300k tps target — never the bottleneck.
+
+### The full empirical chain — what each layer can deliver
+
+| layer | measured ceiling | bottleneck order (lowest first) |
+|---|---|---|
+| LMDB substrate (overlay hit) | 9.3M reads/s | — |
+| OCC drain @ K=N=16, no conflict | 15.7M handler-execs/s (98% eff on 16 cores) | — |
+| Sharded SPSC (M=16 producers) | 34M ops/s | — |
+| Single io_uring (full opts) | ~115k req/s | **per-worker I/O ceiling** |
+| 8 io_urings + SO_REUSEPORT | **619k req/s** | **aggregate I/O ceiling on this hardware** |
+| Sticky-routing (production estimate) | ~1M req/s | with CPU pinning + isolcpus |
+
+**The bottleneck order is: io_uring (slowest) < OCC machinery < SPSC queue.**
+At production scale you're always I/O-bound, never sync-bound. The OCC and
+queue layers are essentially free relative to the I/O budget — a deliberate
+property of the design.
+
+### What makes it hang together
+
+A request enters via SO_REUSEPORT → its home worker → executes single-
+threaded on that worker → produces a delta layer → response goes back on the
+same ring. Across N workers, that's N independent event loops running in
+parallel — the cross-drain parallelism. Nothing coordinates between workers
+in the common case.
+
+When a hot tenant needs more than one worker's worth of CPU, all N workers
+briefly cooperate on it via the OCC machinery, then go back to being
+independent. The transition is in-band (queue-front marker), deterministic
+(decision is in the logged bag), and bounded (~one compound's latency to
+mobilize).
+
+The architectural choice: **make the common path single-worker, lock-free,
+syscall-minimal; make the rare path use the structured OCC parallelism we
+measured separately.** The two share the worker threads, the queue
+mechanism, and the layered overlay substrate — but never share locks or
+barriers in steady state. That's why "N workers × per-worker I/O ceiling =
+production ceiling" works as a mental model: workers are genuinely
+independent in the common case, and the rare case has its budget measured
+separately.
+
+### What's empirically established vs. engineering-still-to-do
+
+**Established by measurement:**
+- Cross-tenant scaling on N workers (linear up to ~8 on this 32-vCPU box).
+- Sharded SPSC throughput (34M ops/s at M=16, 100× the target).
+- OCC drain efficiency (98% at K=N).
+- Aria fallback work-reduction (32× at all-conflict).
+- The B-Priority signaling choice (zero steady-state cost, bounded
+  mobilization).
+- Spin barrier + lock-free reservation as the substrate (zero on-CPU lock
+  contention in perf record).
+
+**Engineering still to do** (not architecture):
+- CPU pinning + `isolcpus` (compresses worker variance, likely lifts
+  16-worker throughput above 8-worker).
+- The Phase 4 `MSG_RING` sticky-routing handoff implementation.
+- TLS termination integration (drives connection home-assignment at
+  handshake).
+- Raft integration at the propose/commit boundary.
+- The kvexp delta-layer overlay rewrite (SPIKE 2 — bounded refactor).
