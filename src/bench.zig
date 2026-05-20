@@ -1678,6 +1678,258 @@ fn coordSchemeCompare(allocator: std.mem.Allocator) !void {
     }
 }
 
+// ─── Queue throughput shootout (algorithmic floor) ──────────────────
+//
+// Pure push/pop, M producers slamming the queue, 1 consumer draining.
+// No spin work — measures the queue's raw ceiling. Compares:
+//   1. Mutex+condvar MPSC (the current baseline, busy-spin pop)
+//   2. Vyukov-style bounded lock-free MPSC (cmpxchg tail + seq slots)
+//   3. Sharded SPSC (M SPSC rings, consumer rotates)
+//
+// All three use power-of-two ring sizes large enough that producers
+// don't wrap-and-block during the measurement window.
+
+// Mutex queue with busy-spin pop (no condvar — for high-throughput pop
+// path where empty is rare). Reuses WorkItem from above.
+const ThroughputMutexQ = struct {
+    m: std.Thread.Mutex = .{},
+    items: std.ArrayListUnmanaged(WorkItem) = .empty,
+    head: usize = 0,
+
+    fn pushBack(self: *ThroughputMutexQ, allocator: std.mem.Allocator, item: WorkItem) !void {
+        self.m.lock();
+        defer self.m.unlock();
+        try self.items.append(allocator, item);
+    }
+
+    fn pop(self: *ThroughputMutexQ) ?WorkItem {
+        self.m.lock();
+        defer self.m.unlock();
+        if (self.head >= self.items.items.len) return null;
+        const item = self.items.items[self.head];
+        self.head += 1;
+        return item;
+    }
+
+    fn deinit(self: *ThroughputMutexQ, allocator: std.mem.Allocator) void {
+        self.items.deinit(allocator);
+        self.* = undefined;
+    }
+};
+
+// Vyukov bounded MPSC: each slot has a sequence number indicating
+// whose round it's ready for. Producer CASes tail forward and waits
+// until slot.seq == claimed_tail (slot empty for that round), writes
+// item, then sets seq = tail+1 (slot full). Consumer reads slot at
+// head when seq == head+1 (full for this round), sets seq = head+cap
+// (empty for next wrap-around). No mutex; pure atomics.
+
+const VyukovSlot = struct {
+    seq: std.atomic.Value(usize) align(64) = .{ .raw = 0 },
+    item: WorkItem = undefined,
+};
+
+const VyukovMpsc = struct {
+    buf: []VyukovSlot,
+    cap: usize,
+    mask: usize,
+    head: std.atomic.Value(usize) align(64) = .{ .raw = 0 },
+    tail: std.atomic.Value(usize) align(64) = .{ .raw = 0 },
+
+    fn init(allocator: std.mem.Allocator, cap_pow2: usize) !VyukovMpsc {
+        std.debug.assert(@popCount(cap_pow2) == 1);
+        const buf = try allocator.alloc(VyukovSlot, cap_pow2);
+        for (buf, 0..) |*s, i| s.* = .{ .seq = .{ .raw = i }, .item = undefined };
+        return .{ .buf = buf, .cap = cap_pow2, .mask = cap_pow2 - 1 };
+    }
+
+    fn deinit(self: *VyukovMpsc, allocator: std.mem.Allocator) void {
+        allocator.free(self.buf);
+        self.* = undefined;
+    }
+
+    fn pushBack(self: *VyukovMpsc, item: WorkItem) void {
+        while (true) {
+            const t = self.tail.load(.monotonic);
+            const slot = &self.buf[t & self.mask];
+            const seq = slot.seq.load(.acquire);
+            if (seq == t) {
+                if (self.tail.cmpxchgWeak(t, t + 1, .monotonic, .monotonic) == null) {
+                    slot.item = item;
+                    slot.seq.store(t + 1, .release);
+                    return;
+                }
+                // CAS failed; retry
+            } else {
+                // Slot not ready (wrap not yet consumed); brief spin then retry
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+
+    fn pop(self: *VyukovMpsc) ?WorkItem {
+        const h = self.head.load(.monotonic);
+        const slot = &self.buf[h & self.mask];
+        const seq = slot.seq.load(.acquire);
+        if (seq != h + 1) return null;
+        const item = slot.item;
+        slot.seq.store(h + self.cap, .release);
+        self.head.store(h + 1, .release);
+        return item;
+    }
+};
+
+// Sharded SPSC: M producer rings, one consumer that rotates through them.
+const SpscRing = struct {
+    buf: []WorkItem,
+    cap: usize,
+    mask: usize,
+    head: std.atomic.Value(usize) align(64) = .{ .raw = 0 },
+    tail: std.atomic.Value(usize) align(64) = .{ .raw = 0 },
+
+    fn init(allocator: std.mem.Allocator, cap_pow2: usize) !SpscRing {
+        std.debug.assert(@popCount(cap_pow2) == 1);
+        return .{
+            .buf = try allocator.alloc(WorkItem, cap_pow2),
+            .cap = cap_pow2,
+            .mask = cap_pow2 - 1,
+        };
+    }
+
+    fn deinit(self: *SpscRing, allocator: std.mem.Allocator) void {
+        allocator.free(self.buf);
+        self.* = undefined;
+    }
+
+    fn pushBack(self: *SpscRing, item: WorkItem) void {
+        const t = self.tail.load(.monotonic);
+        // Spin if full (single-producer, only this thread writes tail).
+        while (t -% self.head.load(.acquire) >= self.cap) std.atomic.spinLoopHint();
+        self.buf[t & self.mask] = item;
+        self.tail.store(t +% 1, .release);
+    }
+
+    fn pop(self: *SpscRing) ?WorkItem {
+        const h = self.head.load(.monotonic);
+        const t = self.tail.load(.acquire);
+        if (h == t) return null;
+        const item = self.buf[h & self.mask];
+        self.head.store(h +% 1, .release);
+        return item;
+    }
+};
+
+// ── Producer/consumer driver fns ──
+
+fn producerMutex(q: *ThroughputMutexQ, allocator: std.mem.Allocator, count: usize) void {
+    var i: usize = 0;
+    while (i < count) : (i += 1) q.pushBack(allocator, .{ .compound = i }) catch @panic("OOM");
+}
+
+fn producerVyukov(q: *VyukovMpsc, count: usize) void {
+    var i: usize = 0;
+    while (i < count) : (i += 1) q.pushBack(.{ .compound = i });
+}
+
+fn producerSpsc(r: *SpscRing, count: usize) void {
+    var i: usize = 0;
+    while (i < count) : (i += 1) r.pushBack(.{ .compound = i });
+}
+
+fn benchMutex(allocator: std.mem.Allocator, M: usize, total: usize) !f64 {
+    var q = ThroughputMutexQ{};
+    defer q.deinit(allocator);
+    // Pre-reserve so producer-side alloc isn't measured as queue contention.
+    try q.items.ensureTotalCapacity(allocator, total);
+    const per = total / M;
+    const ths = try allocator.alloc(std.Thread, M);
+    defer allocator.free(ths);
+    const start = std.time.Instant.now() catch unreachable;
+    for (0..M) |i| ths[i] = try std.Thread.spawn(.{}, producerMutex, .{ &q, allocator, per });
+    var consumed: usize = 0;
+    while (consumed < total) {
+        if (q.pop()) |_| consumed += 1 else std.atomic.spinLoopHint();
+    }
+    for (ths) |t| t.join();
+    const elapsed_ns = (std.time.Instant.now() catch unreachable).since(start);
+    return @as(f64, @floatFromInt(total)) * 1e9 / @as(f64, @floatFromInt(elapsed_ns));
+}
+
+fn benchVyukov(allocator: std.mem.Allocator, M: usize, total: usize, cap: usize) !f64 {
+    var q = try VyukovMpsc.init(allocator, cap);
+    defer q.deinit(allocator);
+    const per = total / M;
+    const ths = try allocator.alloc(std.Thread, M);
+    defer allocator.free(ths);
+    const start = std.time.Instant.now() catch unreachable;
+    for (0..M) |i| ths[i] = try std.Thread.spawn(.{}, producerVyukov, .{ &q, per });
+    var consumed: usize = 0;
+    while (consumed < total) {
+        if (q.pop()) |_| consumed += 1 else std.atomic.spinLoopHint();
+    }
+    for (ths) |t| t.join();
+    const elapsed_ns = (std.time.Instant.now() catch unreachable).since(start);
+    return @as(f64, @floatFromInt(total)) * 1e9 / @as(f64, @floatFromInt(elapsed_ns));
+}
+
+fn benchSharded(allocator: std.mem.Allocator, M: usize, total: usize, cap_each: usize) !f64 {
+    const rings = try allocator.alloc(SpscRing, M);
+    defer {
+        for (rings) |*r| r.deinit(allocator);
+        allocator.free(rings);
+    }
+    for (rings) |*r| r.* = try SpscRing.init(allocator, cap_each);
+    const per = total / M;
+    const ths = try allocator.alloc(std.Thread, M);
+    defer allocator.free(ths);
+    const start = std.time.Instant.now() catch unreachable;
+    for (0..M) |i| ths[i] = try std.Thread.spawn(.{}, producerSpsc, .{ &rings[i], per });
+    // Consumer: rotate through rings.
+    var consumed: usize = 0;
+    var idx: usize = 0;
+    while (consumed < total) {
+        if (rings[idx].pop()) |_| consumed += 1;
+        idx = (idx + 1) % M;
+    }
+    for (ths) |t| t.join();
+    const elapsed_ns = (std.time.Instant.now() catch unreachable).since(start);
+    return @as(f64, @floatFromInt(total)) * 1e9 / @as(f64, @floatFromInt(elapsed_ns));
+}
+
+fn coordQueueShootout(allocator: std.mem.Allocator) !void {
+    const TOTAL: usize = 2_000_000;
+    const MS = [_]usize{ 1, 4, 8, 16 };
+    const CAP: usize = 1 << 14; // 16k; big enough to avoid full-blocking
+
+    std.debug.print(
+        "\nQueue throughput shootout — pure push/pop, no work  (2M ops per cell, ring cap 16k)\n" ++
+            "==============================================================\n" ++
+            "                       M=1        M=4        M=8       M=16   (Mops/s)\n",
+        .{},
+    );
+
+    std.debug.print("  mutex+spin pop      ", .{});
+    for (MS) |m| {
+        const rate = try benchMutex(allocator, m, TOTAL);
+        std.debug.print("{d:>7.2}   ", .{rate / 1e6});
+    }
+    std.debug.print("\n", .{});
+
+    std.debug.print("  Vyukov MPSC (LF)    ", .{});
+    for (MS) |m| {
+        const rate = try benchVyukov(allocator, m, TOTAL, CAP);
+        std.debug.print("{d:>7.2}   ", .{rate / 1e6});
+    }
+    std.debug.print("\n", .{});
+
+    std.debug.print("  sharded SPSC        ", .{});
+    for (MS) |m| {
+        const rate = try benchSharded(allocator, m, TOTAL, CAP);
+        std.debug.print("{d:>7.2}   ", .{rate / 1e6});
+    }
+    std.debug.print("\n", .{});
+}
+
 fn occContentionSweep(allocator: std.mem.Allocator) !void {
     // 1ms/item handler, N=64: enough width for 16t early rounds, K=1 1t
     // stays around 2s (N²/2K × 1ms) so the bench is profilable in ~10s.
@@ -2189,7 +2441,10 @@ pub fn main() !void {
     try hotTenantSplitSweep(allocator);
     try chainAtomicVsPrefixPeel(allocator);
     try coordSchemeCompare(allocator);
-    try coordSchemeCompareLockFree(allocator);
+    // coordSchemeCompareLockFree is slow due to priority.swap-on-every-pop
+    // and isn't load-bearing for the design — keep code, skip from main.
+    // try coordSchemeCompareLockFree(allocator);
+    try coordQueueShootout(allocator);
 
     std.debug.print(
         "\ncontended single-tenant reads (rove kvdirect shape, 200 gets/req)\n" ++
