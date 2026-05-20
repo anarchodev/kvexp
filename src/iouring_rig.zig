@@ -19,8 +19,9 @@ const IoUring = linux.IoUring;
 const REQ_SIZE: usize = 16;
 const RESP_SIZE: usize = 16;
 const RING_ENTRIES: u16 = 2048;
-const NUM_CLIENT_THREADS: usize = 64;
-const CONNS_PER_THREAD: usize = 4;
+const NUM_SERVER_WORKERS: usize = 16;
+const NUM_CLIENT_THREADS: usize = 256;
+const CONNS_PER_THREAD: usize = 4; // 1024 total conns, max client parallelism
 const DURATION_NS: u64 = 3 * std.time.ns_per_s;
 
 // Buffer ring config for multi-shot recv.
@@ -45,14 +46,15 @@ const ConnState = struct {
     tx: [RESP_SIZE]u8 = [_]u8{'O'} ** RESP_SIZE,
 };
 
-fn make_listen() !struct { fd: i32, port: u16 } {
+fn make_listen(target_port: u16) !struct { fd: i32, port: u16 } {
     const sock = try std.posix.socket(linux.AF.INET, linux.SOCK.STREAM, linux.IPPROTO.TCP);
     errdefer std.posix.close(sock);
     const one: c_int = 1;
     try std.posix.setsockopt(sock, linux.SOL.SOCKET, linux.SO.REUSEPORT, std.mem.asBytes(&one));
+    try std.posix.setsockopt(sock, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&one));
     var addr = linux.sockaddr.in{
         .family = linux.AF.INET,
-        .port = 0,
+        .port = std.mem.nativeToBig(u16, target_port),
         .addr = std.mem.nativeToBig(u32, 0x7F000001),
         .zero = [_]u8{0} ** 8,
     };
@@ -63,7 +65,14 @@ fn make_listen() !struct { fd: i32, port: u16 } {
     return .{ .fd = sock, .port = std.mem.bigToNative(u16, addr.port) };
 }
 
-fn server_worker(listen_fd: i32, counter: *std.atomic.Value(u64), stop: *std.atomic.Value(bool)) !void {
+fn server_worker(port: u16, counter: *std.atomic.Value(u64), stop: *std.atomic.Value(bool)) !void {
+    // Each worker creates its OWN listen socket on the same port via
+    // SO_REUSEPORT; kernel distributes incoming connections across them
+    // (BPF hash by 4-tuple). This is the standard way to scale io_uring
+    // accept across rings.
+    const listen = try make_listen(port);
+    defer std.posix.close(listen.fd);
+    const listen_fd = listen.fd;
     // SQPOLL: kernel polls the SQ ring; submit() is just a memory write,
     // no io_uring_enter syscall on the hot path. Kernel thread costs one
     // core when active. sq_thread_idle = 100ms so it sleeps quickly when
@@ -188,29 +197,42 @@ fn client_thread(port: u16, num_conns: usize, stop: *std.atomic.Value(bool)) !vo
 
 pub fn main() !void {
     const alloc = std.heap.c_allocator;
-    const listen = try make_listen();
-    defer std.posix.close(listen.fd);
-    std.debug.print("io_uring rig: listening on 127.0.0.1:{d}\n", .{listen.port});
+    // Main creates a temp listen socket just to discover an ephemeral port,
+    // then closes it. Workers each bind their own listen sockets to that
+    // port via SO_REUSEPORT.
+    const port_disco = try make_listen(0);
+    const port = port_disco.port;
+    std.posix.close(port_disco.fd);
+    std.debug.print("io_uring rig: listening on 127.0.0.1:{d}\n", .{port});
 
     var counter = std.atomic.Value(u64).init(0);
     var stop = std.atomic.Value(bool).init(false);
 
-    const server_t = try std.Thread.spawn(.{}, server_worker, .{ listen.fd, &counter, &stop });
+    // N server workers, all sharing the same listen fd. Each ring submits
+    // multi-shot accept; kernel distributes new connections among the
+    // rings' accept queues. Each accepted conn lives on the ring that
+    // accepted it (own buf_group, own conn map).
+    const servers = try alloc.alloc(std.Thread, NUM_SERVER_WORKERS);
+    defer alloc.free(servers);
+    for (servers) |*t| t.* = try std.Thread.spawn(.{}, server_worker, .{ port, &counter, &stop });
+
+    // Give workers a moment to bind their listen sockets before clients connect.
+    std.Thread.sleep(50 * std.time.ns_per_ms);
 
     const clients = try alloc.alloc(std.Thread, NUM_CLIENT_THREADS);
     defer alloc.free(clients);
-    for (clients) |*t| t.* = try std.Thread.spawn(.{}, client_thread, .{ listen.port, CONNS_PER_THREAD, &stop });
+    for (clients) |*t| t.* = try std.Thread.spawn(.{}, client_thread, .{ port, CONNS_PER_THREAD, &stop });
 
     std.Thread.sleep(DURATION_NS);
     stop.store(true, .release);
 
     for (clients) |t| t.join();
-    server_t.join();
+    for (servers) |t| t.join();
 
     const total = counter.load(.monotonic);
     const dur_s = @as(f64, @floatFromInt(DURATION_NS)) / 1e9;
     std.debug.print(
-        "  1 server, {d}×{d}={d} conns, {d:.2}s   total={d}   throughput={d:.1}k req/s\n",
-        .{ NUM_CLIENT_THREADS, CONNS_PER_THREAD, NUM_CLIENT_THREADS * CONNS_PER_THREAD, dur_s, total, @as(f64, @floatFromInt(total)) / dur_s / 1000.0 },
+        "  {d} servers, {d}×{d}={d} conns, {d:.2}s   total={d}   throughput={d:.1}k req/s\n",
+        .{ NUM_SERVER_WORKERS, NUM_CLIENT_THREADS, CONNS_PER_THREAD, NUM_CLIENT_THREADS * CONNS_PER_THREAD, dur_s, total, @as(f64, @floatFromInt(total)) / dur_s / 1000.0 },
     );
 }
