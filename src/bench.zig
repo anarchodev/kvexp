@@ -1034,15 +1034,18 @@ fn chainAtomicVsPrefixPeel(allocator: std.mem.Allocator) !void {
         const big_k = N * H + N_W + 2; // covers conflict_shard + per-strategy private shards
         const ca_r = try runDrainBag(allocator, ca.items, big_k, W, WORK_NS, 1.0, false);
         const cw_r = try runDrainBag(allocator, cw.items, big_k, W, WORK_NS, 1.0, false);
+        const cwg_r = try runDrainBag(allocator, cw.items, big_k, W, WORK_NS, 0.9, false); // chain-W + Aria gate
         const pp_r = try runDrainBag(allocator, pp.items, big_k, W, WORK_NS, 1.0, true);
 
         const ca_ms = @as(f64, @floatFromInt(ca_r.wall_ns)) / 1e6;
         const cw_ms = @as(f64, @floatFromInt(cw_r.wall_ns)) / 1e6;
+        const cwg_ms = @as(f64, @floatFromInt(cwg_r.wall_ns)) / 1e6;
         const pp_ms = @as(f64, @floatFromInt(pp_r.wall_ns)) / 1e6;
         std.debug.print(
-            "  {s}  chain-atomic(N=8) {d:>6.2}ms   chain-W(N=16) {d:>6.2}ms   prefix-peel {d:>6.2}ms" ++
-                "   (cw/pp={d:.1}×)\n",
-            .{ cs.name, ca_ms, cw_ms, pp_ms, cw_ms / pp_ms },
+            "  {s}\n" ++
+                "    chain-atomic(N=8) {d:>6.2}ms ex={d:>3}    chain-W(N=16) {d:>6.2}ms ex={d:>3}\n" ++
+                "    chain-W+gate     {d:>6.2}ms ex={d:>3} r={d}    prefix-peel  {d:>6.2}ms ex={d:>3}\n",
+            .{ cs.name, ca_ms, ca_r.execs, cw_ms, cw_r.execs, cwg_ms, cwg_r.execs, cwg_r.rounds, pp_ms, pp_r.execs },
         );
     }
 }
