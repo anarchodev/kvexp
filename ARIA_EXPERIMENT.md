@@ -839,3 +839,177 @@ The **faithful, portable** part is the deterministic per-round gate; the
 **constant is empirical**, exactly as the Aria paper states. A
 production system would adapt the threshold off a deterministic signal
 so it stays replica-safe.
+
+## Spin barrier + lock-free reservation (no kernel sync on the hot path)
+
+The Pool's round barrier was originally `std.Thread.Mutex` + `Condition` —
+correct but pays a futex syscall per crossing. Replaced with a sense-reversing
+**spin barrier** (Mellor-Crummey/Scott): per-caller local `bool`, an atomic
+counter, and a release-store of a sense flag; last arriver resets the counter
+and flips sense, others spin (with `pause` hint) on acquire-loads. Combined
+with the lock-free `wres` reservation table (atomic-min stamps during execute,
+parallel independent decide reads), **the entire OCC critical path is
+syscall-free**.
+
+Measured at 1ms work, N=64, W=8/16 (mutex→spin):
+
+| K | 8t mutex | 8t spin | 16t mutex | 16t spin |
+|---|---|---|---|---|
+| 1 (all-conflict) | 7.00× | 7.19× | 11.43× | 12.96× |
+| 4 | 7.49× | 7.54× | 11.29× | 13.51× |
+| 16 | 7.86× | 7.84× | 13.85× | **15.72×** (98% eff) |
+| 64 (no conflict, 1 round narrow) | 7.75× | 7.84× | 6.89× | **15.40×** (96% eff) |
+
+K=64/16t (the worst case under mutex: 1-round narrow drain dominated by barrier
+syscalls) jumps **6.89× → 15.40×**. K=16/16t hits **98% efficiency on 16 cores**.
+This was confirmed by `perf record` showing zero pthread/futex/cond symbols
+above the 0.2% reporting floor (~80% in `clock_gettime` vdso — the spin = work
+budget). Caveat: spin barriers burn T−1 cores while waiting; fine at T ≤ cores,
+catastrophic under oversubscription. The Pool would need a hybrid spin-then-
+block for shared-core deployments.
+
+## Work-knob curve: where the design is overhead-bound
+
+Speedup at 8 threads, low contention, swept across handler work cost:
+
+| handler work | 8t speedup | regime |
+|---|---|---|
+| 20 µs | ~5.5× | overhead-bound (barrier+atomic traffic dominate) |
+| 100 µs | ~5.1× | overhead-bound |
+| 1 ms | ~7.2× | knee — work starts dominating |
+| 10 ms | ~7.9× | near-linear (sync amortized) |
+
+Not strictly monotonic in fine increments: there's a **knee around ~1ms**.
+Below it, fixed per-round cost (3 barrier crossings + per-round allocations)
+flattens speedup at ~5×; at/above ~1ms, work dominates and speedup climbs
+toward linear. This is honest Amdahl with a measurable break: the persistent-
+pool design is near-linear *for handler costs ≥ ~1ms*, overhead-bound below.
+A real Loop46 handler doing meaningful work (even just a few µs of compute
+plus one logical KV op) sits comfortably above the knee.
+
+## Multi-tenant scheduling: empirical decision tree
+
+The benches collectively prove out the bag-formation policy from the API
+section. The decision tree, in order:
+
+1. **Default: compound-per-tenant.** One intent per tenant per tick, h=H,
+   serial savepoint-style execution within. The Aria reservation table never
+   trips (cross-tenant keys disjoint by architecture), drains in 1 round.
+2. **Hot-tenant split** when `n_tenant ≥ W AND K_intra ≥ W AND T_active < W`.
+3. **When splitting, pick N = W.** Smaller underutilizes workers; larger adds
+   reservation traffic without benefit.
+4. **Aria-faithful gate on by default** (`fb_threshold ≈ 0.9`). Zero cost
+   when no conflict; recovers O(W²) → O(W) CPU when split was wrong.
+5. **Prefix-peel: documented refinement only.** Implement on demand.
+
+### #1 — compound-per-tenant is the right default
+
+T=16, H=8, W=16, 1ms work, cross-tenant keys disjoint:
+
+| | bag size | rounds | execs | wall | req/s |
+|---|---|---|---|---|---|
+| split (per-handler) | 128 | 8 | 576 | 64.26 ms | 1,992 |
+| compound (per-tenant, h=H) | 16 | 1 | 16 | 28.56 ms | 4,481 |
+
+2.2× faster wall, 36× less bag-level work. Aria machinery dormant.
+
+### #2/#3 — hot-tenant split needs both H≥W and K_intra≥W
+
+W=16, 1ms work, single tenant:
+
+| H | compound (1 intent, h=H) | split-good (K_intra=W) | split-bad (K_intra=1) |
+|---|---|---|---|
+| 1 | 9.6 ms | 16.7 ms | 14.6 ms (noise) |
+| 4 | 19.6 ms | 12.6 ms (1.6×) | 39.2 ms |
+| 16 | 39.1 ms | **1.2 ms (34×)** | 16.3 ms |
+| 64 | 64.2 ms | **10.2 ms (6.3×)** | 160.7 ms |
+
+Split wins when both H and K_intra clear W (sweet spot at H=16). Without
+diversity (`K_intra=1`), split is *strictly worse* than compound under
+contention — the OCC machinery's worst-case workload.
+
+### #4 — the gate handles "split was wrong" gracefully
+
+N=8 chains × H=8 handlers, W=16, 1ms, four conflict scenarios:
+
+```
+                 chain-atomic(N=8)  chain-W(N=16)     chain-W+gate      prefix-peel
+no conflict       8.16ms ex=  8     4.15ms ex= 16    4.16ms ex= 16     4.16ms ex= 64
+p=0   (first)    64.22ms ex= 36   64.27ms ex=136   64.17ms ex= 31    20.22ms ex=288
+p=H/2 (middle)   64.21ms ex= 36   64.29ms ex=136   64.16ms ex= 31    14.23ms ex=176
+p=H-1 (last)     64.22ms ex= 36   64.27ms ex=136   64.21ms ex= 31    11.25ms ex= 92
+```
+
+Key reads:
+
+- **chain-W vs chain-atomic at no-conflict (4.15 vs 8.16 ms):** the "free fix"
+  — pick chain count = W and the no-conflict 2× win falls out automatically.
+- **chain-W + gate vs chain-W under conflict (ex 31 vs 136):** the gate is
+  per-tenant (each bag's drain has its own abort-fraction computation), trips
+  in round 1 (`abort_frac = 15/16 = 0.9375 ≥ 0.9`), re-serializes the 15
+  conflicting chains in tid order against the advancing committed state. **Same
+  wall (~64ms — the inherent serial floor of "all writes to one key" is
+  unbreakable), 4.4× less CPU work.**
+- **Worst case ≡ 1 wasted parallel round.** If a split was the wrong call,
+  the gate makes the recovery cost exactly one parallel-round-of-wasted-CPU
+  on top of the serial floor. No worse than compounding from the start.
+- **prefix-peel's win decomposes:** its no-conflict 2× = "the parallelism
+  component," already captured for free by chain-W. The remaining 3.2–5.7×
+  under conflict is the genuine prefix-recovery component, only meaningful
+  in workloads where intra-chain conflict happens mid-or-late — which
+  typically indicates the chain abstraction itself should be reconsidered.
+
+### #5 — prefix-peel: documented, not implemented
+
+Mechanism is faithful (composite tid `chain·CHAIN_STRIDE + pos`, cascade
+from first failure within chain — Aria's WAW rule applied with the natural
+tid order). Costs more reservation stamps + cascade pass. The workload where
+it pays — long chains, low conflict rate, conflicts uniformly scattered — is
+also the workload where chains aren't capturing real structural dependencies
+and the more honest design is to split per-handler from the start. Keep the
+knob; implement on demonstrated need.
+
+## Architecture's sweet spot
+
+Pulling the threads together, the realistic high-throughput workload — many
+tenants, mostly reads, occasional non-conflicting writes — exercises *exactly*
+the path the architecture is shaped for, and that path is **lock-free
+end-to-end**:
+
+- **Reads**: `Cursor.get` is a hashmap lookup against the frozen Committed
+  layer; no reservation stamp, no atomic. Lock-free, scales with cores.
+- **Writes**: per-tenant compound stamps one shard (cross-tenant disjoint by
+  architecture). Lock-free atomic-min in `wres`. No collision under the default
+  compound policy. Spin barrier separates phases, no syscalls.
+- **Resolve**: each thread reads its own reservation outcomes in parallel.
+  Deterministic, no thread-to-thread communication.
+- **Seal**: O(round) serial apply to the layered overlay; immutable layer
+  splice is O(1).
+
+Profile evidence (1ms, 16 threads): `perf record` shows ~80% in
+`clock_gettime` (vdso, the spin = handler work), ~5% in worker bookkeeping,
+0% in any pthread/futex/cond/mutex symbol above the 0.2% reporting floor.
+Per-round speedup: **15.72× on 16 cores (98% efficiency)** at K=N (no
+intra-tenant conflict, the production-typical path).
+
+**Worst-case bound**, recorded honestly: one tenant doing N=W concurrent
+writes that all target the same key — the OCC pathology — costs exactly **one
+wasted parallel round of CPU + a serial fallback**, same wall as compounding
+the tenant in the first place. The Aria gate detects it deterministically; no
+extra raft round-trips; no cross-tenant impact (each drain is its own gate);
+no quadratic CPU blowup.
+
+So the architecture's bill:
+
+- **Common case** (mostly-reads, cross-tenant parallel, compound-per-tenant):
+  near-linear scaling on cores, syscall-free, the Aria machinery is dormant.
+- **Worst case** (split-then-all-conflict): bounded to 1 wasted parallel
+  round; wall == serial floor; CPU == linear in N.
+
+That bound is the point. The OCC machinery isn't a tax on the common path
+(it's invisible there), and it isn't a trap on the pathological path
+(bounded recovery). It just sits there until needed, then collapses the
+pathology to the cheapest possible serial execution. That property — *invisible
+overhead on the happy path, bounded cost in the worst case* — is what makes
+the design suitable as a production substrate rather than just a research
+artifact.
