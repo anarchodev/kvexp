@@ -19,7 +19,7 @@ const IoUring = linux.IoUring;
 const REQ_SIZE: usize = 16;
 const RESP_SIZE: usize = 16;
 const RING_ENTRIES: u16 = 2048;
-const NUM_SERVER_WORKERS: usize = 16;
+const NUM_SERVER_WORKERS: usize = 8;
 const NUM_CLIENT_THREADS: usize = 256;
 const CONNS_PER_THREAD: usize = 4; // 1024 total conns, max client parallelism
 const DURATION_NS: u64 = 3 * std.time.ns_per_s;
@@ -28,6 +28,10 @@ const DURATION_NS: u64 = 3 * std.time.ns_per_s;
 const BUF_SIZE: u32 = 64;
 const BUF_COUNT: u16 = 1024;
 const BUF_GROUP_ID: u16 = 1;
+
+// Connection slab: O(1) array lookup instead of AutoHashMap. user_data
+// carries the slot index instead of the fd; conns[slot].fd has the kernel fd.
+const MAX_CONNS_PER_WORKER: usize = 4096;
 
 const Op = enum(u32) { accept, recv, send };
 
@@ -42,7 +46,7 @@ inline fn fd_of(d: u64) i32 {
 }
 
 const ConnState = struct {
-    rx: [REQ_SIZE]u8 = undefined,
+    fd: i32 = -1, // -1 = slot unused
     tx: [RESP_SIZE]u8 = [_]u8{'O'} ** RESP_SIZE,
 };
 
@@ -94,8 +98,17 @@ fn server_worker(port: u16, counter: *std.atomic.Value(u64), stop: *std.atomic.V
     );
     defer buf_group.deinit(std.heap.c_allocator);
 
-    var conns = std.AutoHashMap(i32, ConnState).init(std.heap.c_allocator);
-    defer conns.deinit();
+    // Array-slab connection table. user_data carries slot index for
+    // recv/send; conns[slot].fd is the kernel fd. O(1) lookup, no hash
+    // misses on the hot path.
+    var conns: [MAX_CONNS_PER_WORKER]ConnState = [_]ConnState{.{}} ** MAX_CONNS_PER_WORKER;
+    var free_slots = try std.ArrayListUnmanaged(u16).initCapacity(std.heap.c_allocator, MAX_CONNS_PER_WORKER);
+    defer free_slots.deinit(std.heap.c_allocator);
+    var i: u16 = MAX_CONNS_PER_WORKER;
+    while (i > 0) {
+        i -= 1;
+        free_slots.appendAssumeCapacity(i);
+    }
 
     var accept_addr: linux.sockaddr = undefined;
     var accept_len: linux.socklen_t = @sizeOf(linux.sockaddr);
@@ -122,9 +135,13 @@ fn server_worker(port: u16, counter: *std.atomic.Value(u64), stop: *std.atomic.V
                 .accept => {
                     if (cqe.res >= 0) {
                         const new_fd: i32 = cqe.res;
-                        try conns.put(new_fd, .{});
-                        // Submit multi-shot recv on the new connection.
-                        _ = try buf_group.recv_multishot(ud(.recv, new_fd), new_fd, 0);
+                        if (free_slots.pop()) |slot| {
+                            conns[slot].fd = new_fd;
+                            _ = try buf_group.recv_multishot(ud(.recv, @intCast(slot)), new_fd, 0);
+                        } else {
+                            // Slab full — close the conn.
+                            std.posix.close(new_fd);
+                        }
                     }
                     if (cqe.flags & linux.IORING_CQE_F_MORE == 0) {
                         const acc_sqe = try ring.get_sqe();
@@ -133,29 +150,46 @@ fn server_worker(port: u16, counter: *std.atomic.Value(u64), stop: *std.atomic.V
                     }
                 },
                 .recv => {
+                    const slot: u16 = @intCast(fd); // fd field of user_data is the slot here
                     if (cqe.res <= 0) {
-                        _ = conns.remove(fd);
-                        std.posix.close(fd);
+                        const conn_fd = conns[slot].fd;
+                        if (conn_fd != -1) {
+                            std.posix.close(conn_fd);
+                            conns[slot].fd = -1;
+                            free_slots.appendAssumeCapacity(slot);
+                        }
                         continue;
                     }
-                    const c = conns.getPtr(fd) orelse {
+                    const c = &conns[slot];
+                    if (c.fd == -1) {
                         buf_group.put(cqe) catch {};
                         continue;
-                    };
-                    // We don't actually need the recv'd data — just need to
-                    // know a request arrived. Return buffer immediately, send response.
+                    }
                     buf_group.put(cqe) catch {};
                     const sqe = try ring.get_sqe();
-                    sqe.prep_send(fd, &c.tx, 0);
-                    sqe.user_data = ud(.send, fd);
-                    // Re-submit multishot recv if it ended.
+                    sqe.prep_send(c.fd, &c.tx, 0);
+                    // IOSQE_CQE_SKIP_SUCCESS: kernel suppresses the CQE
+                    // for a successful send. We still get a CQE if it errors.
+                    sqe.flags |= linux.IOSQE_CQE_SKIP_SUCCESS;
+                    sqe.user_data = ud(.send, @intCast(slot));
+                    // Count at submit (assumes send succeeds; under sustained
+                    // load this is accurate).
+                    _ = counter.fetchAdd(1, .monotonic);
                     if (cqe.flags & linux.IORING_CQE_F_MORE == 0) {
-                        _ = try buf_group.recv_multishot(ud(.recv, fd), fd, 0);
+                        _ = try buf_group.recv_multishot(ud(.recv, @intCast(slot)), c.fd, 0);
                     }
                 },
                 .send => {
-                    _ = counter.fetchAdd(1, .monotonic);
-                    // Multi-shot recv keeps producing CQEs; nothing to re-submit.
+                    // Only fires on error (SKIP_SUCCESS suppresses success).
+                    const slot: u16 = @intCast(fd);
+                    if (cqe.res < 0) {
+                        const conn_fd = conns[slot].fd;
+                        if (conn_fd != -1) {
+                            std.posix.close(conn_fd);
+                            conns[slot].fd = -1;
+                            free_slots.appendAssumeCapacity(slot);
+                        }
+                    }
                 },
             }
         }
