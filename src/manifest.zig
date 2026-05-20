@@ -2251,6 +2251,134 @@ fn freeSnapshotLayers(
     map.deinit(allocator);
 }
 
+// ─── Read-set capture (Phase 2e.C) ───────────────────────────────────
+//
+// A `Snapshot` can be put into capture mode (`beginCapture` /
+// `takeCapture`). While capture is active, every `Snapshot.get` and
+// `Snapshot.scanPrefix` records what it observed into a per-snapshot
+// buffer; `takeCapture` transfers ownership of the captured data
+// into a `ReadSet` the caller can hold past `Snapshot.close`.
+//
+// The ReadSet is the substrate-level primitive for the aria-side
+// hermetic-replay tape (Phase 2e.aria.C). kvexp produces faithful
+// recorded observations; aria wraps them with `(request, envelope)`
+// to assemble the full per-request artifact and drives the replay.
+
+/// One observed key in a captured `ReadSet`. The value field is
+/// `null` for both tombstone-shadowed reads and true-absence reads
+/// — replay only needs to know what the handler observed, which is
+/// "not found" in both cases. `layer_id` distinguishes the
+/// provenance for audit / pinning purposes:
+///   * `Some(id)` — observation resolved in the blessed Layer with
+///                  that id (either a value hit or a tombstone hit).
+///   * `null`     — observation resolved in LMDB, or no source
+///                  contained the key (true absence).
+pub const ReadRecord = struct {
+    key: []const u8,
+    value: ?[]const u8,
+    layer_id: ?u64,
+};
+
+/// One captured point-read: which store, and what was observed.
+pub const PointRead = struct {
+    store_id: u64,
+    record: ReadRecord,
+};
+
+/// One captured `scanPrefix` invocation: the prefix that was asked
+/// for, plus every key the cursor would have enumerated (sorted
+/// ascending by key). This records the *full* result set rather
+/// than just what the caller iterated — needed so replay catches
+/// "scan range with no matches" / "scan that stopped early"
+/// distinctions deterministically.
+///
+/// Phase 2e.C ships scan capture with `layer_id = null` for every
+/// entry — the merge across blessed layers + LMDB loses per-entry
+/// attribution and threading it through is a future enhancement.
+/// Replay correctness doesn't need layer_id; the value is what
+/// matters.
+pub const ScanCapture = struct {
+    store_id: u64,
+    prefix: []const u8,
+    entries: []const ReadRecord,
+};
+
+/// The captured set returned by `Snapshot.takeCapture`. Owns all
+/// the key / value / prefix bytes; can outlive the Snapshot it was
+/// captured against.
+pub const ReadSet = struct {
+    points: []const PointRead,
+    scans: []const ScanCapture,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *ReadSet) void {
+        for (self.points) |p| {
+            self.allocator.free(p.record.key);
+            if (p.record.value) |v| self.allocator.free(v);
+        }
+        self.allocator.free(self.points);
+        for (self.scans) |s| {
+            self.allocator.free(s.prefix);
+            for (s.entries) |e| {
+                self.allocator.free(e.key);
+                if (e.value) |v| self.allocator.free(v);
+            }
+            self.allocator.free(s.entries);
+        }
+        self.allocator.free(self.scans);
+        self.* = undefined;
+    }
+};
+
+/// Internal capture state held on the Snapshot while capture is
+/// active. Records pointers / clones into its own allocator;
+/// `takeCapture` transfers the storage to the public `ReadSet`.
+const CaptureBuffer = struct {
+    allocator: std.mem.Allocator,
+    points: std.ArrayListUnmanaged(PointRead) = .empty,
+    scans: std.ArrayListUnmanaged(ScanCapture) = .empty,
+
+    fn deinit(self: *CaptureBuffer) void {
+        for (self.points.items) |p| {
+            self.allocator.free(p.record.key);
+            if (p.record.value) |v| self.allocator.free(v);
+        }
+        self.points.deinit(self.allocator);
+        for (self.scans.items) |s| {
+            self.allocator.free(s.prefix);
+            for (s.entries) |e| {
+                self.allocator.free(e.key);
+                if (e.value) |v| self.allocator.free(v);
+            }
+            self.allocator.free(@constCast(s.entries));
+        }
+        self.scans.deinit(self.allocator);
+    }
+
+    /// Record an observation from `Snapshot.get`. Clones key + value
+    /// into the buffer's allocator so the capture is independent of
+    /// the original Snapshot / Layer lifetime.
+    fn recordPoint(
+        self: *CaptureBuffer,
+        store_id: u64,
+        key: []const u8,
+        value_alias: ?[]const u8,
+        layer_id: ?u64,
+    ) std.mem.Allocator.Error!void {
+        const k = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(k);
+        const v: ?[]const u8 = if (value_alias) |va|
+            try self.allocator.dupe(u8, va)
+        else
+            null;
+        errdefer if (v) |vv| self.allocator.free(vv);
+        try self.points.append(self.allocator, .{
+            .store_id = store_id,
+            .record = .{ .key = k, .value = v, .layer_id = layer_id },
+        });
+    }
+};
+
 pub const Snapshot = struct {
     manifest: *Manifest,
     read_txn: lmdb.Txn,
@@ -2259,12 +2387,54 @@ pub const Snapshot = struct {
     /// owned refcount unit. Reads walk newest → oldest, then descend
     /// to the captured `read_txn`.
     layers: std.AutoHashMapUnmanaged(u64, []*Layer),
+    /// Phase 2e.C: opt-in read-set capture. `null` for the
+    /// (default) capture-off case; `Some` when `beginCapture` has
+    /// been called and not yet matched by `takeCapture`.
+    capture: ?CaptureBuffer = null,
 
     pub fn close(self: *Snapshot) void {
         _ = self.manifest.metrics.snapshot_close_total.fetchAdd(1, .monotonic);
+        if (self.capture) |*buf| buf.deinit();
+        self.capture = null;
         freeSnapshotLayers(self.manifest.allocator, &self.layers);
         self.read_txn.abort();
         self.* = undefined;
+    }
+
+    /// Turn on read-set capture for this Snapshot (Phase 2e.C).
+    /// Subsequent `get` / `scanPrefix` calls record what they
+    /// observed into a per-snapshot buffer; `takeCapture` later
+    /// transfers the captured data into a `ReadSet` the caller can
+    /// hold past `Snapshot.close`. The `allocator` argument owns the
+    /// captured key / value / prefix bytes — typically the host's
+    /// long-lived arena, distinct from the per-call short-term
+    /// allocator passed to `get`.
+    ///
+    /// Returns `error.CaptureAlreadyOpen` if capture is already on
+    /// (one capture session at a time per Snapshot).
+    pub fn beginCapture(self: *Snapshot, allocator: std.mem.Allocator) !void {
+        if (self.capture != null) return error.CaptureAlreadyOpen;
+        self.capture = .{ .allocator = allocator };
+    }
+
+    /// Stop capturing and transfer ownership of the recorded data
+    /// to the caller. The returned `ReadSet` outlives the Snapshot
+    /// — close the Snapshot at any time after, freeing the ReadSet
+    /// via `ReadSet.deinit` when done.
+    ///
+    /// Returns `error.NoActiveCapture` if `beginCapture` was never
+    /// called (or has already been matched by a `takeCapture`).
+    pub fn takeCapture(self: *Snapshot) !ReadSet {
+        if (self.capture == null) return error.NoActiveCapture;
+        var buf = self.capture.?;
+        self.capture = null;
+        const points = try buf.points.toOwnedSlice(buf.allocator);
+        const scans = try buf.scans.toOwnedSlice(buf.allocator);
+        return .{
+            .points = points,
+            .scans = scans,
+            .allocator = buf.allocator,
+        };
     }
 
     pub fn get(
@@ -2274,20 +2444,57 @@ pub const Snapshot = struct {
         key: []const u8,
     ) !?[]u8 {
         self.manifest.metrics.recordGet();
+
+        // Walk newest → oldest, recording the source on hit. The
+        // result is either:
+        //   * a value alias into Layer or LMDB memory + `found_layer`
+        //     set to the producing layer (null for LMDB),
+        //   * a tombstone observation + `found_layer` set to the
+        //     layer that contained it (caller sees null),
+        //   * true absence — neither blessed nor LMDB had the key.
+        var found_value_alias: ?[]const u8 = null;
+        var found_layer: ?u64 = null;
+        var saw_tombstone = false;
+
         if (self.layers.get(store_id)) |refs| {
             var i: usize = refs.len;
             while (i > 0) {
                 i -= 1;
                 if (refs[i].get(key)) |entry| {
                     switch (entry) {
-                        .value => |v| return try allocator.dupe(u8, v),
-                        .tombstone => return null,
+                        .value => |v| {
+                            found_value_alias = v;
+                            found_layer = refs[i].id;
+                        },
+                        .tombstone => {
+                            saw_tombstone = true;
+                            found_layer = refs[i].id;
+                        },
                     }
+                    break;
                 }
             }
         }
-        const dbi = self.manifest.lookupDbi(store_id) orelse return null;
-        if (try self.read_txn.get(dbi, key)) |bytes| return try allocator.dupe(u8, bytes);
+        if (found_value_alias == null and !saw_tombstone) {
+            if (self.manifest.lookupDbi(store_id)) |dbi| {
+                if (try self.read_txn.get(dbi, key)) |bytes| {
+                    found_value_alias = bytes;
+                }
+            }
+        }
+
+        // Record into capture, if active. Tombstone observations
+        // collapse to `value = null` since the handler sees null in
+        // both cases; `layer_id` preserves the distinction for
+        // consumers that care.
+        if (self.capture) |*buf| {
+            const observed_value: ?[]const u8 =
+                if (saw_tombstone) null else found_value_alias;
+            try buf.recordPoint(store_id, key, observed_value, found_layer);
+        }
+
+        if (saw_tombstone) return null;
+        if (found_value_alias) |v| return try allocator.dupe(u8, v);
         return null;
     }
 
@@ -2354,7 +2561,104 @@ pub const Snapshot = struct {
             .out_val = &.{},
         };
         try cur.primeTree();
+
+        // Capture-on path (Phase 2e.C): eagerly drain the live cursor
+        // into a sorted full result set, record it in the capture
+        // buffer, and return a pre-materialized cursor over the same
+        // data so the caller's iteration produces identical output.
+        //
+        // The eager drain is the only way to capture the *full* set —
+        // a lazy cursor would let the caller stop early and lose
+        // tail entries, which would break replay determinism. Cost:
+        // an extra pass + a clone per entry; opt-in via beginCapture.
+        if (self.capture != null) {
+            return try self.scanPrefixDrainForCapture(store_id, prefix, &cur);
+        }
         return cur;
+    }
+
+    /// Helper for `scanPrefix` capture mode (Phase 2e.C). Drains the
+    /// live merge cursor into a fresh sorted slice, records it in
+    /// the capture buffer (separate clones), and returns a new
+    /// cursor that walks the captured slice with `has_lmdb = false`.
+    /// The live cursor is consumed + deinited; the returned cursor
+    /// is independent.
+    fn scanPrefixDrainForCapture(
+        self: *Snapshot,
+        store_id: u64,
+        prefix: []const u8,
+        live: *SnapshotPrefixCursor,
+    ) !SnapshotPrefixCursor {
+        // The live cursor is mid-prime. Drain it, collecting one
+        // independent clone per entry for the new (pre-materialized)
+        // cursor (owned by the manifest's allocator), and a second
+        // clone for the capture buffer (owned by the *capture's*
+        // allocator so the ReadSet can be freed independently).
+        const alloc = self.manifest.allocator;
+        const cap_alloc = self.capture.?.allocator;
+        var captured_entries: std.ArrayListUnmanaged(ReadRecord) = .empty;
+        var cursor_overlay: std.ArrayListUnmanaged(TxnPrefixCursor.Entry) = .empty;
+        // On any failure, free everything we've cloned so far —
+        // captured_entries via cap_alloc, cursor_overlay via alloc.
+        errdefer {
+            for (captured_entries.items) |e| {
+                cap_alloc.free(e.key);
+                if (e.value) |v| cap_alloc.free(v);
+            }
+            captured_entries.deinit(cap_alloc);
+            for (cursor_overlay.items) |e| {
+                alloc.free(e.key);
+                if (e.value) |v| alloc.free(v);
+            }
+            cursor_overlay.deinit(alloc);
+        }
+
+        while (try live.next()) {
+            const k = live.key();
+            const v = live.value();
+            try captured_entries.append(cap_alloc, .{
+                .key = try cap_alloc.dupe(u8, k),
+                .value = try cap_alloc.dupe(u8, v),
+                // Phase 2e.C ships scan capture without per-entry
+                // layer attribution — see ScanCapture's doc comment.
+                .layer_id = null,
+            });
+            try cursor_overlay.append(alloc, .{
+                .key = try alloc.dupe(u8, k),
+                .value = try alloc.dupe(u8, v),
+            });
+        }
+        live.deinit();
+
+        // Stash the captured set in the buffer. The entries slice +
+        // every key/value byte is owned by `cap_alloc`; the buffer's
+        // own bookkeeping (the ScanCapture struct in the scans list)
+        // is also `cap_alloc`.
+        const cap_buf = &self.capture.?;
+        try cap_buf.scans.append(cap_alloc, .{
+            .store_id = store_id,
+            .prefix = try cap_alloc.dupe(u8, prefix),
+            .entries = try captured_entries.toOwnedSlice(cap_alloc),
+        });
+
+        // Build a fresh cursor over our owned-overlay slice. No
+        // LMDB-side iteration needed — the drained list already
+        // covers the LMDB merge.
+        var out: SnapshotPrefixCursor = .{
+            .allocator = alloc,
+            .lmdb_cur = .{ .ptr = null },
+            .has_lmdb = false,
+            .prefix = try alloc.dupe(u8, prefix),
+            .overlay = try cursor_overlay.toOwnedSlice(alloc),
+            .ov_idx = 0,
+            .have_tree = false,
+            .tree_key = &.{},
+            .tree_val = &.{},
+            .out_key = &.{},
+            .out_val = &.{},
+        };
+        try out.primeTree();
+        return out;
     }
 
     pub fn listStores(self: *Snapshot, allocator: std.mem.Allocator) ![]u64 {
@@ -3611,6 +3915,278 @@ test "poison blocks writes; reopen clears" {
     try h.cycle();
     try testing.expect(!h.manifest.isPoisoned());
     try testing.expect(try h.manifest.hasStore(1));
+}
+
+// ── Phase 2e.C: Snapshot read-set capture ─────────────────────────────
+
+test "Snapshot.capture: point read records (key, value, layer_id)" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    {
+        var t = try h.quickTxn(1);
+        try t.put("k", "v");
+        try t.commit();
+    }
+    var snap = try h.manifest.openSnapshot();
+    defer snap.close();
+
+    try snap.beginCapture(testing.allocator);
+    const got = (try snap.get(testing.allocator, 1, "k")).?;
+    testing.allocator.free(got);
+
+    var rs = try snap.takeCapture();
+    defer rs.deinit();
+
+    try testing.expectEqual(@as(usize, 1), rs.points.len);
+    try testing.expectEqual(@as(u64, 1), rs.points[0].store_id);
+    try testing.expectEqualStrings("k", rs.points[0].record.key);
+    try testing.expectEqualStrings("v", rs.points[0].record.value.?);
+    // Layer id was assigned by Txn.commit (the first sealed layer in
+    // a fresh tenant gets id 0).
+    try testing.expectEqual(@as(?u64, 0), rs.points[0].record.layer_id);
+}
+
+test "Snapshot.capture: tombstone observation records value=null, layer_id=Some" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    {
+        // First write the key durably, then tombstone it in a second
+        // commit so the tombstone is in a blessed Layer and shadows
+        // LMDB.
+        var t = try h.quickTxn(1);
+        try t.put("doomed", "still here");
+        try t.commit();
+        try h.manifest.flush();
+        var t2 = try h.quickTxn(1);
+        _ = try t2.delete("doomed");
+        try t2.commit();
+    }
+    var snap = try h.manifest.openSnapshot();
+    defer snap.close();
+
+    try snap.beginCapture(testing.allocator);
+    const got = try snap.get(testing.allocator, 1, "doomed");
+    try testing.expect(got == null);
+
+    var rs = try snap.takeCapture();
+    defer rs.deinit();
+
+    try testing.expectEqual(@as(usize, 1), rs.points.len);
+    try testing.expectEqualStrings("doomed", rs.points[0].record.key);
+    try testing.expect(rs.points[0].record.value == null); // tombstone collapses to null
+    try testing.expect(rs.points[0].record.layer_id != null); // provenance preserved
+}
+
+test "Snapshot.capture: absence records value=null, layer_id=null" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+    var snap = try h.manifest.openSnapshot();
+    defer snap.close();
+
+    try snap.beginCapture(testing.allocator);
+    const got = try snap.get(testing.allocator, 1, "absent");
+    try testing.expect(got == null);
+
+    var rs = try snap.takeCapture();
+    defer rs.deinit();
+
+    try testing.expectEqual(@as(usize, 1), rs.points.len);
+    try testing.expect(rs.points[0].record.value == null);
+    try testing.expect(rs.points[0].record.layer_id == null);
+}
+
+test "Snapshot.capture: LMDB hit records layer_id=null" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    {
+        var t = try h.quickTxn(1);
+        try t.put("durable", "yes");
+        try t.commit();
+    }
+    try h.manifest.flush(); // fold so the value lives in LMDB
+    var snap = try h.manifest.openSnapshot();
+    defer snap.close();
+
+    try snap.beginCapture(testing.allocator);
+    const got = (try snap.get(testing.allocator, 1, "durable")).?;
+    testing.allocator.free(got);
+
+    var rs = try snap.takeCapture();
+    defer rs.deinit();
+
+    try testing.expectEqual(@as(usize, 1), rs.points.len);
+    try testing.expectEqualStrings("yes", rs.points[0].record.value.?);
+    try testing.expect(rs.points[0].record.layer_id == null);
+}
+
+test "Snapshot.capture: beginCapture twice returns CaptureAlreadyOpen" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+    var snap = try h.manifest.openSnapshot();
+    defer snap.close();
+
+    try snap.beginCapture(testing.allocator);
+    try testing.expectError(error.CaptureAlreadyOpen, snap.beginCapture(testing.allocator));
+
+    var rs = try snap.takeCapture(); // drain so deinit is clean
+    rs.deinit();
+}
+
+test "Snapshot.capture: takeCapture without begin returns NoActiveCapture" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+    var snap = try h.manifest.openSnapshot();
+    defer snap.close();
+
+    try testing.expectError(error.NoActiveCapture, snap.takeCapture());
+}
+
+test "Snapshot.capture: ReadSet outlives the Snapshot it was captured against" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    {
+        var t = try h.quickTxn(1);
+        try t.put("k", "v");
+        try t.commit();
+    }
+    var rs: ReadSet = blk: {
+        var snap = try h.manifest.openSnapshot();
+        defer snap.close();
+        try snap.beginCapture(testing.allocator);
+        const got = (try snap.get(testing.allocator, 1, "k")).?;
+        testing.allocator.free(got);
+        break :blk try snap.takeCapture();
+    };
+    defer rs.deinit();
+    // Snapshot is closed; ReadSet's owned bytes still valid.
+    try testing.expectEqualStrings("k", rs.points[0].record.key);
+    try testing.expectEqualStrings("v", rs.points[0].record.value.?);
+}
+
+test "Snapshot.capture: multiple gets accumulate into one ReadSet" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    {
+        var t = try h.quickTxn(1);
+        try t.put("a", "1");
+        try t.put("b", "2");
+        try t.commit();
+    }
+    var snap = try h.manifest.openSnapshot();
+    defer snap.close();
+
+    try snap.beginCapture(testing.allocator);
+    const va = (try snap.get(testing.allocator, 1, "a")).?;
+    testing.allocator.free(va);
+    const vb = (try snap.get(testing.allocator, 1, "b")).?;
+    testing.allocator.free(vb);
+    const vmissing = try snap.get(testing.allocator, 1, "c");
+    try testing.expect(vmissing == null);
+
+    var rs = try snap.takeCapture();
+    defer rs.deinit();
+    try testing.expectEqual(@as(usize, 3), rs.points.len);
+    try testing.expectEqualStrings("a", rs.points[0].record.key);
+    try testing.expectEqualStrings("b", rs.points[1].record.key);
+    try testing.expectEqualStrings("c", rs.points[2].record.key);
+    try testing.expect(rs.points[2].record.value == null);
+}
+
+test "Snapshot.capture: scanPrefix records the full sorted result set" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    {
+        var t = try h.quickTxn(1);
+        try t.put("user/alice", "1");
+        try t.put("user/bob", "2");
+        try t.put("user/carol", "3");
+        try t.put("other/x", "ignored");
+        try t.commit();
+    }
+    try h.manifest.flush(); // mix overlay + LMDB
+    {
+        var t = try h.quickTxn(1);
+        try t.put("user/dave", "4"); // stays on the blessed stack
+        try t.commit();
+    }
+    var snap = try h.manifest.openSnapshot();
+    defer snap.close();
+
+    try snap.beginCapture(testing.allocator);
+    var cur = try snap.scanPrefix(1, "user/");
+    defer cur.deinit();
+    // Iterate to ensure the cursor still works post-drain.
+    var iterated_count: usize = 0;
+    while (try cur.next()) iterated_count += 1;
+    try testing.expectEqual(@as(usize, 4), iterated_count);
+
+    var rs = try snap.takeCapture();
+    defer rs.deinit();
+
+    try testing.expectEqual(@as(usize, 1), rs.scans.len);
+    const scan = rs.scans[0];
+    try testing.expectEqual(@as(u64, 1), scan.store_id);
+    try testing.expectEqualStrings("user/", scan.prefix);
+    try testing.expectEqual(@as(usize, 4), scan.entries.len);
+    // Sorted ascending; mixes LMDB-side (alice, bob, carol) + blessed
+    // (dave).
+    try testing.expectEqualStrings("user/alice", scan.entries[0].key);
+    try testing.expectEqualStrings("1", scan.entries[0].value.?);
+    try testing.expectEqualStrings("user/bob", scan.entries[1].key);
+    try testing.expectEqualStrings("user/carol", scan.entries[2].key);
+    try testing.expectEqualStrings("user/dave", scan.entries[3].key);
+    try testing.expectEqualStrings("4", scan.entries[3].value.?);
+}
+
+test "Snapshot.capture: empty scanPrefix records prefix + empty entries" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+    var snap = try h.manifest.openSnapshot();
+    defer snap.close();
+
+    try snap.beginCapture(testing.allocator);
+    var cur = try snap.scanPrefix(1, "absent/");
+    defer cur.deinit();
+    try testing.expect(!(try cur.next()));
+
+    var rs = try snap.takeCapture();
+    defer rs.deinit();
+    try testing.expectEqual(@as(usize, 1), rs.scans.len);
+    try testing.expectEqualStrings("absent/", rs.scans[0].prefix);
+    try testing.expectEqual(@as(usize, 0), rs.scans[0].entries.len);
+}
+
+test "Snapshot.capture: close-with-active-capture frees the buffer" {
+    // No leak under the testing allocator if Snapshot.close drops
+    // the capture state cleanly.
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    {
+        var t = try h.quickTxn(1);
+        try t.put("k", "v");
+        try t.commit();
+    }
+    var snap = try h.manifest.openSnapshot();
+    try snap.beginCapture(testing.allocator);
+    const got = (try snap.get(testing.allocator, 1, "k")).?;
+    testing.allocator.free(got);
+    // No takeCapture — close has to free the buffer's contents.
+    snap.close();
 }
 
 test "Snapshot: sees blessed stack + LMDB; not in-flight Txn" {
