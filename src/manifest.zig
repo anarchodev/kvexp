@@ -142,6 +142,22 @@ const META_DBI_NAME: [:0]const u8 = "_meta";
 const STORES_DBI_NAME: [:0]const u8 = "_stores";
 const META_RAFT_APPLY_KEY: []const u8 = "raft_apply_idx";
 
+/// Magic at byte 0 of a checkpoint blob (Phase 2e.D). Distinct from
+/// `LAYER_BLOB_MAGIC` so a single-Layer blob can't be mistaken for
+/// a checkpoint. Bytes on disk: 0x4B 0x56 0x43 0x50 ("KVCP" — kvexp
+/// checkpoint, little-endian).
+pub const CHECKPOINT_BLOB_MAGIC: u32 = 0x5043564B;
+
+/// Current version of the checkpoint blob encoding. Bumped only
+/// when the on-disk multi-Layer container format changes; older
+/// blobs are refused so the caller can migrate deliberately.
+pub const CHECKPOINT_BLOB_VERSION: u8 = 1;
+
+/// Header = magic(4) + version(1) + tenant_id(8) + layer_count(4)
+/// + total_layer_bytes(8) = 25 bytes. Trailer = SHA-256 = 32 bytes.
+const CHECKPOINT_BLOB_HEADER_SIZE: usize = 25;
+const CHECKPOINT_BLOB_TRAILER_SIZE: usize = 32;
+
 fn storeDbiName(id: u64, buf: *[19]u8) [:0]const u8 {
     return std.fmt.bufPrintZ(buf, "s_{x:0>16}", .{id}) catch unreachable;
 }
@@ -1002,6 +1018,287 @@ pub const Manifest = struct {
         self.dbis_lock.lock();
         defer self.dbis_lock.unlock();
         return self.dbis.get(id);
+    }
+
+    // ── checkpoint (Phase 2e.D) ─────────────────────────────────────
+    //
+    // A *checkpoint blob* is one self-contained byte sequence holding
+    // every blessed Layer for one tenant, plus a manifest of layer
+    // sizes and a trailing integrity hash. aria treats it as an
+    // opaque artifact: it uploads it via its `Sink` (Phase 2e.aria.B),
+    // content-addresses it by `Layer.hash` per layer, and uses
+    // `installCheckpoint` to restore.
+    //
+    // The format is deterministic — two manifests with identical
+    // blessed stacks produce byte-identical blobs, so two replicas
+    // can compare checkpoint blob hashes as a coarse divergence
+    // tripwire complementing the per-layer one (2e.aria.A).
+
+    /// Concatenated multi-Layer blob covering an entire tenant's
+    /// blessed stack at the moment of capture. Plus the per-layer
+    /// content hashes, extracted in pass for aria's index.
+    pub const CheckpointBlob = struct {
+        /// Owns the bytes (allocator below).
+        blob: []u8,
+        /// Per-layer `Layer.hash()` values, in stack order
+        /// (oldest first). Allows aria to build its sync-table
+        /// entry without re-deserializing.
+        layer_hashes: []const [32]u8,
+        allocator: std.mem.Allocator,
+
+        pub fn deinit(self: *CheckpointBlob) void {
+            self.allocator.free(self.blob);
+            self.allocator.free(self.layer_hashes);
+            self.* = undefined;
+        }
+    };
+
+    pub const CheckpointBlobError = error{
+        CheckpointBlobTruncated,
+        CheckpointBlobBadMagic,
+        CheckpointBlobUnsupportedVersion,
+        CheckpointBlobCorrupt,
+        CheckpointTargetNotEmpty,
+    };
+
+    /// Serialize the current blessed Layer stack for `tenant` into
+    /// one self-contained blob (Phase 2e.D). Holds `durabilize_lock`
+    /// so no concurrent fold can shrink the stack mid-serialize; the
+    /// blob captures whatever was blessed at entry.
+    ///
+    /// Format:
+    ///
+    ///     Header (25 bytes):
+    ///         u32  CHECKPOINT_BLOB_MAGIC      (little-endian)
+    ///         u8   CHECKPOINT_BLOB_VERSION
+    ///         u64  tenant_id                  (informational)
+    ///         u32  layer_count
+    ///         u64  total_layer_bytes          (sanity sum)
+    ///
+    ///     Size table (8·layer_count bytes):
+    ///         u64  size of each layer blob, oldest first
+    ///
+    ///     Layer blobs (concatenated):
+    ///         each is a full `Layer.serialize` blob — magic,
+    ///         version, entries, its own trailing integrity hash
+    ///
+    ///     Trailer (32 bytes):
+    ///         [32]u8  SHA-256(header || size table || layer blobs)
+    ///
+    /// Returns `error.StoreNotFound` if the tenant doesn't exist.
+    /// An empty blessed stack returns a valid blob with
+    /// `layer_count = 0` — aria can sniff that and skip uploading.
+    pub fn serializeBlessed(self: *Manifest, tenant: u64, allocator: std.mem.Allocator) !CheckpointBlob {
+        try self.checkAlive();
+        self.durabilize_lock.lock();
+        defer self.durabilize_lock.unlock();
+
+        // The tenant must exist durably; the in-memory TenantState
+        // may or may not be allocated yet (it's lazy — only created
+        // on the first `acquire`). A tenant with no TenantState has
+        // an empty blessed stack by construction.
+        if (!try self.hasStore(tenant)) return error.StoreNotFound;
+
+        const ts_opt: ?*TenantState = blk: {
+            self.tenants_lock.lock();
+            defer self.tenants_lock.unlock();
+            if (self.tenants.get(tenant)) |ts_ptr| {
+                ts_ptr.retain();
+                break :blk ts_ptr;
+            }
+            break :blk null;
+        };
+        defer if (ts_opt) |ts| ts.releaseRef(self.allocator);
+
+        // Snapshot the blessed stack under tenant lock; retain each
+        // Layer so a concurrent commit appending above can't shift
+        // them under us. (durabilize_lock blocks fold; commit-side
+        // append is still possible, but appends at index >= n so the
+        // 0..n prefix is stable.) If there's no TenantState the
+        // stack is empty.
+        var n: usize = 0;
+        var layers: []*Layer = &.{};
+        var layers_owned = false;
+        if (ts_opt) |ts| {
+            ts.lock.lock();
+            n = ts.blessed.items.len;
+            if (n > 0) {
+                layers = try allocator.alloc(*Layer, n);
+                layers_owned = true;
+                for (ts.blessed.items, 0..) |l, i| layers[i] = l.retain();
+            }
+            ts.lock.unlock();
+        }
+        defer if (layers_owned) {
+            for (layers) |l| l.release();
+            allocator.free(layers);
+        };
+
+        // Per-layer: serialize once, hash once. Build the size table
+        // + hash list in pass.
+        const layer_blobs = try allocator.alloc([]u8, n);
+        defer {
+            for (layer_blobs) |b| allocator.free(b);
+            allocator.free(layer_blobs);
+        }
+        var hashes = try allocator.alloc([32]u8, n);
+        errdefer allocator.free(hashes);
+
+        var total_layer_bytes: u64 = 0;
+        for (layers, 0..) |l, i| {
+            layer_blobs[i] = try l.serialize(allocator);
+            hashes[i] = l.hash();
+            total_layer_bytes += layer_blobs[i].len;
+        }
+
+        const header_size: usize = CHECKPOINT_BLOB_HEADER_SIZE;
+        const size_table_size: usize = 8 * n;
+        const trailer_size: usize = CHECKPOINT_BLOB_TRAILER_SIZE;
+        const total_size: usize = header_size + size_table_size + @as(usize, @intCast(total_layer_bytes)) + trailer_size;
+
+        const out = try allocator.alloc(u8, total_size);
+        errdefer allocator.free(out);
+
+        var pos: usize = 0;
+        std.mem.writeInt(u32, out[pos..][0..4], CHECKPOINT_BLOB_MAGIC, .little);
+        pos += 4;
+        out[pos] = CHECKPOINT_BLOB_VERSION;
+        pos += 1;
+        std.mem.writeInt(u64, out[pos..][0..8], tenant, .little);
+        pos += 8;
+        std.mem.writeInt(u32, out[pos..][0..4], @intCast(n), .little);
+        pos += 4;
+        std.mem.writeInt(u64, out[pos..][0..8], total_layer_bytes, .little);
+        pos += 8;
+        std.debug.assert(pos == header_size);
+
+        for (layer_blobs) |b| {
+            std.mem.writeInt(u64, out[pos..][0..8], @intCast(b.len), .little);
+            pos += 8;
+        }
+
+        for (layer_blobs) |b| {
+            @memcpy(out[pos..][0..b.len], b);
+            pos += b.len;
+        }
+        std.debug.assert(pos == total_size - trailer_size);
+
+        var sha = std.crypto.hash.sha2.Sha256.init(.{});
+        sha.update(out[0..pos]);
+        sha.final(out[pos..][0..32]);
+
+        return .{
+            .blob = out,
+            .layer_hashes = hashes,
+            .allocator = allocator,
+        };
+    }
+
+    /// Restore a checkpoint produced by `serializeBlessed` into
+    /// `tenant`'s blessed stack. Requires the destination tenant's
+    /// blessed stack to be empty (caller's responsibility to ensure
+    /// — typically a freshly opened Manifest on cold recovery, or a
+    /// tenant that's been folded clean). Returns
+    /// `error.CheckpointTargetNotEmpty` otherwise; partial-install
+    /// is never possible (errdefer rolls the stack back on any
+    /// failure mid-load).
+    ///
+    /// The restored Layers keep their original ids; the tenant's
+    /// `next_layer_id` is advanced past the max installed id so
+    /// future seals don't collide. The next `durabilize` folds the
+    /// restored layers into LMDB, putting the tenant back on the
+    /// pre-checkpoint trajectory.
+    pub fn installCheckpoint(self: *Manifest, tenant: u64, blob: []const u8) !void {
+        try self.checkAlive();
+        self.durabilize_lock.lock();
+        defer self.durabilize_lock.unlock();
+
+        const header_size: usize = CHECKPOINT_BLOB_HEADER_SIZE;
+        const trailer_size: usize = CHECKPOINT_BLOB_TRAILER_SIZE;
+        if (blob.len < header_size + trailer_size) return error.CheckpointBlobTruncated;
+
+        var pos: usize = 0;
+        const magic = std.mem.readInt(u32, blob[pos..][0..4], .little);
+        if (magic != CHECKPOINT_BLOB_MAGIC) return error.CheckpointBlobBadMagic;
+        pos += 4;
+        const version = blob[pos];
+        if (version != CHECKPOINT_BLOB_VERSION) return error.CheckpointBlobUnsupportedVersion;
+        pos += 1;
+        // Embedded tenant_id is informational; aria can sanity-check
+        // against its own routing if it wants. We don't enforce
+        // because aria may legitimately install a blob into a
+        // different tenant id (e.g. tenant re-numbering during
+        // restore).
+        _ = std.mem.readInt(u64, blob[pos..][0..8], .little);
+        pos += 8;
+        const layer_count = std.mem.readInt(u32, blob[pos..][0..4], .little);
+        pos += 4;
+        const total_layer_bytes = std.mem.readInt(u64, blob[pos..][0..8], .little);
+        pos += 8;
+        std.debug.assert(pos == header_size);
+
+        const size_table_start = pos;
+        const size_table_size: usize = 8 *% @as(usize, layer_count);
+        const trailer_start = blob.len - trailer_size;
+        if (size_table_start + size_table_size > trailer_start) return error.CheckpointBlobTruncated;
+        pos += size_table_size;
+        const layer_blobs_start = pos;
+
+        // Verify trailer first — any structural error past this
+        // point implies the body is corrupt, not just oddly shaped.
+        var sha = std.crypto.hash.sha2.Sha256.init(.{});
+        sha.update(blob[0..trailer_start]);
+        var computed_trailer: [32]u8 = undefined;
+        sha.final(&computed_trailer);
+        if (!std.mem.eql(u8, &computed_trailer, blob[trailer_start..][0..32]))
+            return error.CheckpointBlobCorrupt;
+
+        // Verify size-table sum matches the body extent.
+        var sum_sizes: u64 = 0;
+        for (0..layer_count) |i| {
+            const sz = std.mem.readInt(u64, blob[size_table_start + 8 * i ..][0..8], .little);
+            sum_sizes += sz;
+        }
+        if (sum_sizes != total_layer_bytes) return error.CheckpointBlobCorrupt;
+        if (layer_blobs_start + sum_sizes != trailer_start) return error.CheckpointBlobTruncated;
+
+        // Get or create the tenant state, then check it's empty.
+        const ts = try self.getOrCreateTenantState(tenant);
+        defer ts.releaseRef(self.allocator);
+
+        ts.lock.lock();
+        defer ts.lock.unlock();
+
+        if (ts.blessed.items.len > 0) return error.CheckpointTargetNotEmpty;
+
+        // Pre-reserve so the appends below can use
+        // appendAssumeCapacity — keeps the errdefer clean.
+        try ts.blessed.ensureTotalCapacity(self.allocator, layer_count);
+
+        var installed: usize = 0;
+        errdefer {
+            // Roll back any layers we managed to install.
+            for (ts.blessed.items[0..installed]) |l| l.release();
+            ts.blessed.shrinkRetainingCapacity(0);
+            ts.blessed_bytes = 0;
+        }
+
+        var layer_pos = layer_blobs_start;
+        var max_id_plus_one: u64 = 0;
+        for (0..layer_count) |i| {
+            const sz_u64 = std.mem.readInt(u64, blob[size_table_start + 8 * i ..][0..8], .little);
+            const sz: usize = @intCast(sz_u64);
+            const layer_blob = blob[layer_pos..][0..sz];
+            const layer = try overlay_mod.deserializeLayer(self.allocator, layer_blob);
+            errdefer layer.release();
+            ts.blessed.appendAssumeCapacity(layer);
+            ts.blessed_bytes += layer.bytes;
+            if (layer.id + 1 > max_id_plus_one) max_id_plus_one = layer.id + 1;
+            installed += 1;
+            layer_pos += sz;
+        }
+
+        if (ts.next_layer_id < max_id_plus_one) ts.next_layer_id = max_id_plus_one;
     }
 
     // ── snapshot ────────────────────────────────────────────────────
@@ -4221,6 +4518,246 @@ test "Snapshot: sees blessed stack + LMDB; not in-flight Txn" {
     defer testing.allocator.free(b);
     try testing.expectEqualStrings("yes", b);
     try testing.expect((try snap.get(testing.allocator, 1, "inflight")) == null);
+}
+
+// ── Phase 2e.D: Manifest.serializeBlessed / installCheckpoint ─────────
+
+test "Checkpoint: empty blessed stack serializes to a valid layer_count=0 blob" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+
+    var cp = try h.manifest.serializeBlessed(1, testing.allocator);
+    defer cp.deinit();
+    try testing.expectEqual(@as(usize, 0), cp.layer_hashes.len);
+    // Header is still present + valid trailer.
+    try testing.expect(cp.blob.len >= 25 + 32);
+    try testing.expectEqual(CHECKPOINT_BLOB_MAGIC, std.mem.readInt(u32, cp.blob[0..4], .little));
+}
+
+test "Checkpoint: single-layer round trip across a fresh manifest reproduces reads" {
+    var src = try Harness.init();
+    defer src.deinit();
+    try src.manifest.createStore(1);
+    {
+        var t = try src.quickTxn(1);
+        try t.put("k", "v");
+        try t.put("k2", "v2");
+        try t.commit();
+    }
+
+    var cp = try src.manifest.serializeBlessed(1, testing.allocator);
+    defer cp.deinit();
+    try testing.expectEqual(@as(usize, 1), cp.layer_hashes.len);
+
+    // Install into a fresh manifest. Need to createStore first so
+    // the dbi exists when reads route to LMDB later.
+    var dst = try Harness.init();
+    defer dst.deinit();
+    try dst.manifest.createStore(1);
+    try dst.manifest.flush();
+    try dst.manifest.installCheckpoint(1, cp.blob);
+
+    // Reads see the restored data via the blessed stack.
+    var lease = try dst.manifest.acquire(1);
+    defer lease.release();
+    const a = (try lease.get(testing.allocator, "k")).?;
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings("v", a);
+    const b = (try lease.get(testing.allocator, "k2")).?;
+    defer testing.allocator.free(b);
+    try testing.expectEqualStrings("v2", b);
+}
+
+test "Checkpoint: multi-layer stack survives serialize+install with id ordering" {
+    var src = try Harness.init();
+    defer src.deinit();
+    try src.manifest.createStore(1);
+    // Three separate commits → three blessed Layers.
+    {
+        var t = try src.quickTxn(1);
+        try t.put("a", "1");
+        try t.commit();
+    }
+    {
+        var t = try src.quickTxn(1);
+        try t.put("b", "2");
+        try t.commit();
+    }
+    {
+        var t = try src.quickTxn(1);
+        try t.put("c", "3");
+        try t.commit();
+    }
+    const src_ts = src.manifest.tenants.get(1).?;
+    try testing.expectEqual(@as(usize, 3), src_ts.blessed.items.len);
+
+    var cp = try src.manifest.serializeBlessed(1, testing.allocator);
+    defer cp.deinit();
+    try testing.expectEqual(@as(usize, 3), cp.layer_hashes.len);
+
+    var dst = try Harness.init();
+    defer dst.deinit();
+    try dst.manifest.createStore(1);
+    try dst.manifest.flush();
+    try dst.manifest.installCheckpoint(1, cp.blob);
+
+    const dst_ts = dst.manifest.tenants.get(1).?;
+    try testing.expectEqual(@as(usize, 3), dst_ts.blessed.items.len);
+    // Ids preserved through install.
+    try testing.expectEqual(src_ts.blessed.items[0].id, dst_ts.blessed.items[0].id);
+    try testing.expectEqual(src_ts.blessed.items[1].id, dst_ts.blessed.items[1].id);
+    try testing.expectEqual(src_ts.blessed.items[2].id, dst_ts.blessed.items[2].id);
+    // next_layer_id advanced past max installed id.
+    try testing.expect(dst_ts.next_layer_id > dst_ts.blessed.items[2].id);
+}
+
+test "Checkpoint: per-layer hashes returned match Layer.hash()" {
+    var src = try Harness.init();
+    defer src.deinit();
+    try src.manifest.createStore(1);
+    {
+        var t = try src.quickTxn(1);
+        try t.put("k", "v");
+        try t.commit();
+    }
+    var cp = try src.manifest.serializeBlessed(1, testing.allocator);
+    defer cp.deinit();
+
+    const ts = src.manifest.tenants.get(1).?;
+    try testing.expectEqual(@as(usize, 1), cp.layer_hashes.len);
+    try testing.expectEqualSlices(u8, &cp.layer_hashes[0], &ts.blessed.items[0].hash());
+}
+
+test "Checkpoint: after install, durabilize folds restored layers into LMDB" {
+    var src = try Harness.init();
+    defer src.deinit();
+    try src.manifest.createStore(1);
+    {
+        var t = try src.quickTxn(1);
+        try t.put("restored", "yes");
+        try t.commit();
+    }
+    var cp = try src.manifest.serializeBlessed(1, testing.allocator);
+    defer cp.deinit();
+
+    var dst = try Harness.init();
+    defer dst.deinit();
+    try dst.manifest.createStore(1);
+    try dst.manifest.flush();
+    try dst.manifest.installCheckpoint(1, cp.blob);
+
+    // Fold; now the data lives in LMDB and the blessed stack is empty.
+    try dst.manifest.flush();
+    const ts = dst.manifest.tenants.get(1).?;
+    try testing.expectEqual(@as(usize, 0), ts.blessed.items.len);
+
+    var lease = try dst.manifest.acquire(1);
+    defer lease.release();
+    const got = (try lease.get(testing.allocator, "restored")).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("yes", got);
+}
+
+test "Checkpoint: install into a non-empty tenant returns CheckpointTargetNotEmpty" {
+    var src = try Harness.init();
+    defer src.deinit();
+    try src.manifest.createStore(1);
+    {
+        var t = try src.quickTxn(1);
+        try t.put("k", "v");
+        try t.commit();
+    }
+    var cp = try src.manifest.serializeBlessed(1, testing.allocator);
+    defer cp.deinit();
+
+    var dst = try Harness.init();
+    defer dst.deinit();
+    try dst.manifest.createStore(1);
+    {
+        var t = try dst.quickTxn(1);
+        try t.put("preexisting", "data");
+        try t.commit();
+    }
+    try testing.expectError(error.CheckpointTargetNotEmpty, dst.manifest.installCheckpoint(1, cp.blob));
+}
+
+test "installCheckpoint: rejects truncated blob" {
+    var src = try Harness.init();
+    defer src.deinit();
+    try src.manifest.createStore(1);
+    try src.manifest.flush();
+    var cp = try src.manifest.serializeBlessed(1, testing.allocator);
+    defer cp.deinit();
+
+    var dst = try Harness.init();
+    defer dst.deinit();
+    try dst.manifest.createStore(1);
+    try dst.manifest.flush();
+    try testing.expectError(error.CheckpointBlobTruncated, dst.manifest.installCheckpoint(1, cp.blob[0 .. cp.blob.len - 1]));
+}
+
+test "installCheckpoint: rejects wrong magic" {
+    var src = try Harness.init();
+    defer src.deinit();
+    try src.manifest.createStore(1);
+    try src.manifest.flush();
+    var cp = try src.manifest.serializeBlessed(1, testing.allocator);
+    defer cp.deinit();
+    const tampered = try testing.allocator.dupe(u8, cp.blob);
+    defer testing.allocator.free(tampered);
+    tampered[0] ^= 0xFF;
+
+    var dst = try Harness.init();
+    defer dst.deinit();
+    try dst.manifest.createStore(1);
+    try dst.manifest.flush();
+    try testing.expectError(error.CheckpointBlobBadMagic, dst.manifest.installCheckpoint(1, tampered));
+}
+
+test "installCheckpoint: rejects bit-flipped layer payload via outer trailer" {
+    // The outer checkpoint trailer covers the inner layer blobs, so
+    // a bit flip in a layer blob is caught at the checkpoint level
+    // before we even start parsing the layer.
+    var src = try Harness.init();
+    defer src.deinit();
+    try src.manifest.createStore(1);
+    {
+        var t = try src.quickTxn(1);
+        try t.put("k", "v");
+        try t.commit();
+    }
+    var cp = try src.manifest.serializeBlessed(1, testing.allocator);
+    defer cp.deinit();
+    const tampered = try testing.allocator.dupe(u8, cp.blob);
+    defer testing.allocator.free(tampered);
+    // Flip a byte well inside the layer payload (skip past the size
+    // table — header(25) + size_table(8) + layer header etc).
+    tampered[60] ^= 0xFF;
+
+    var dst = try Harness.init();
+    defer dst.deinit();
+    try dst.manifest.createStore(1);
+    try dst.manifest.flush();
+    try testing.expectError(error.CheckpointBlobCorrupt, dst.manifest.installCheckpoint(1, tampered));
+}
+
+test "Checkpoint: empty stack blob → empty stack install (no-op restore)" {
+    var src = try Harness.init();
+    defer src.deinit();
+    try src.manifest.createStore(1);
+    try src.manifest.flush();
+    var cp = try src.manifest.serializeBlessed(1, testing.allocator);
+    defer cp.deinit();
+
+    var dst = try Harness.init();
+    defer dst.deinit();
+    try dst.manifest.createStore(1);
+    try dst.manifest.flush();
+    try dst.manifest.installCheckpoint(1, cp.blob);
+    const ts = dst.manifest.tenants.get(1).?;
+    try testing.expectEqual(@as(usize, 0), ts.blessed.items.len);
 }
 
 test "dumpSnapshot / loadSnapshot round-trip" {
