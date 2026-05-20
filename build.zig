@@ -71,4 +71,20 @@ pub fn build(b: *std.Build) void {
     const run_crash_test = b.addRunArtifact(crash_test_exe);
     const crash_test_step = b.step("crash-test", "Real-crash recovery tests (parent SIGKILLs child)");
     crash_test_step.dependOn(&run_crash_test.step);
+
+    // io_uring throughput rig (Phase 1: single ring baseline). Standalone
+    // — doesn't link kvexp, just stdlib. ReleaseFast for honest numbers.
+    const rig_mod = b.createModule(.{
+        .root_source_file = b.path("src/iouring_rig.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    rig_mod.link_libc = true;
+    const rig_exe = b.addExecutable(.{
+        .name = "iouring-rig",
+        .root_module = rig_mod,
+    });
+    const run_rig = b.addRunArtifact(rig_exe);
+    const rig_step = b.step("iouring-rig", "Run the io_uring throughput rig");
+    rig_step.dependOn(&run_rig.step);
 }
