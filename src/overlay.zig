@@ -336,6 +336,61 @@ pub const Layer = struct {
     pub fn count(self: *const Layer) usize {
         return self.entries.count();
     }
+
+    /// Terminal mutation: transfer ownership of every key/value buffer
+    /// from this layer into `dest`, draining the layer's entries map.
+    /// Same semantics as `Overlay.moveInto` — this layer (the closer-
+    /// to-cursor source) wins on key collision; `dest`'s prior value
+    /// is freed. After the call this layer carries zero entries (and
+    /// zero bytes); a subsequent `release` frees only the empty map
+    /// and the struct itself.
+    ///
+    /// **Single-shot, terminal**: this is the only operation that
+    /// mutates a sealed Layer. It is called once, at the "bless" step
+    /// (Phase 2b: `Txn.commit` slow path → `main_overlay`), under the
+    /// tenant lock that also serializes any reader. After the drain
+    /// the Layer must not be read again — its contents are gone.
+    /// Phase 2d retires this path entirely: by then the blessed slot
+    /// is itself a Layer and `bless` is a pointer move.
+    ///
+    /// Panics on OOM growing `dest`'s map (same recovery model as
+    /// the rest of `Overlay`).
+    pub fn drainIntoOverlay(self: *Layer, dest: *Overlay) void {
+        std.debug.assert(self.allocator.ptr == dest.allocator.ptr);
+        var it = self.entries.iterator();
+        while (it.next()) |e| {
+            const k = e.key_ptr.*;
+            const v = e.value_ptr.*;
+            const src_v_bytes: usize = switch (v) {
+                .value => |val| val.len,
+                .tombstone => 0,
+            };
+            const gop = dest.entries.getOrPut(dest.allocator, k) catch
+                @panic("OOM in Layer.drainIntoOverlay.getOrPut");
+            if (gop.found_existing) {
+                // dest already has this key. Free OUR key bytes (dest
+                // keeps its own copy), free dest's prior value, install
+                // our value.
+                self.allocator.free(k);
+                switch (gop.value_ptr.*) {
+                    .value => |old| {
+                        dest.bytes -= old.len;
+                        dest.allocator.free(old);
+                    },
+                    .tombstone => {},
+                }
+                dest.bytes += src_v_bytes;
+                gop.value_ptr.* = v;
+            } else {
+                // Transfer our key + value into dest verbatim.
+                gop.key_ptr.* = k;
+                gop.value_ptr.* = v;
+                dest.bytes += k.len + src_v_bytes;
+            }
+        }
+        self.entries.clearRetainingCapacity();
+        self.bytes = 0;
+    }
 };
 
 // -----------------------------------------------------------------------------
@@ -519,6 +574,45 @@ test "Layer: byte accounting transfers from overlay" {
     ov.lock.unlock();
     defer layer.release();
     try testing.expectEqual(expected, layer.bytes);
+}
+
+test "Layer: drainIntoOverlay transfers entries; layer left empty" {
+    var dest = Overlay.init(testing.allocator);
+    defer dest.deinit();
+    // Pre-populate dest with an entry that will collide AND one that
+    // won't, to exercise both the override-and-free path and the
+    // pure-transfer path.
+    dest.lock.lock();
+    dest.putLocked("collide", "old");
+    dest.putLocked("other", "untouched");
+    dest.lock.unlock();
+    try testing.expectEqual(@as(usize, "collide".len + "old".len + "other".len + "untouched".len), dest.bytes);
+
+    var src = Overlay.init(testing.allocator);
+    defer src.deinit();
+    src.lock.lock();
+    src.putLocked("collide", "new"); // overrides dest
+    src.putLocked("fresh", "v"); //    moves cleanly into dest
+    src.tombstoneLocked("dead"); //    moves cleanly into dest
+    const layer = src.sealLocked(99);
+    src.lock.unlock();
+    // Layer takes the win-on-collision semantics of Overlay.moveInto.
+    dest.lock.lock();
+    layer.drainIntoOverlay(&dest);
+    dest.lock.unlock();
+    defer layer.release(); // empty layer; release frees only struct + map
+
+    try testing.expectEqual(@as(usize, 0), layer.count());
+    try testing.expectEqual(@as(usize, 0), layer.bytes);
+    // dest: "collide" overridden, "other" untouched, "fresh" + "dead" arrived.
+    dest.lock.lock();
+    defer dest.lock.unlock();
+    try testing.expectEqualStrings("new", dest.getLocked("collide").?.value);
+    try testing.expectEqualStrings("untouched", dest.getLocked("other").?.value);
+    try testing.expectEqualStrings("v", dest.getLocked("fresh").?.value);
+    try testing.expect(dest.getLocked("dead").? == .tombstone);
+    // bytes: collide=7+3, other=5+9, fresh=5+1, dead=4 = 10+14+6+4 = 34
+    try testing.expectEqual(@as(usize, 34), dest.bytes);
 }
 
 test "Layer: overlay reusable after seal (next round writes fresh)" {

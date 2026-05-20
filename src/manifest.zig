@@ -70,6 +70,7 @@ const lmdb = @import("lmdb.zig");
 const overlay_mod = @import("overlay.zig");
 const Overlay = overlay_mod.Overlay;
 const OverlayEntry = overlay_mod.OverlayEntry;
+const Layer = overlay_mod.Layer;
 
 pub const InitOptions = struct {
     /// Maximum number of stores (LMDB sub-DBIs). Plus 2 reserved for
@@ -1072,6 +1073,14 @@ const TenantState = struct {
     chain_head: ?*Txn = null,
     chain_tail: ?*Txn = null,
 
+    /// Monotone per-tenant counter used as the id of the next sealed
+    /// Layer. Bumped under `lock` at every seal point (`beginTxn`'s
+    /// seal-the-predecessor step and the solo-Txn seal at
+    /// `Txn.commit` slow path). Phase 2c onwards uses the id as the
+    /// cursor / snapshot anchor; today it is informational +
+    /// per-layer-hash key.
+    next_layer_id: u64 = 0,
+
     /// Refcount = (1 if still in Manifest.tenants) + (1 per outstanding
     /// StoreLease). dropStore removes the map entry and drops the
     /// map's reference; the last lease holder's release() then frees.
@@ -1131,8 +1140,28 @@ pub const Txn = struct {
     /// top-level Txns (parent == null).
     chain_prev: ?*Txn,
     chain_next: ?*Txn,
-    /// This Txn's own writes.
+    /// This Txn's own writes — the mutable side. Active only while
+    /// this Txn is the current writer (chain tail and lease-holding,
+    /// or a live savepoint). Once a *successor* top-level Txn opens
+    /// above this one (or this one hits a commit slow path on its
+    /// own), the writes are moved into `sealed` (Phase 2b) and this
+    /// Overlay becomes empty; from then on reads route through the
+    /// sealed Layer.
     overlay: Overlay,
+    /// Phase 2b: an immutable, refcounted Layer holding this Txn's
+    /// writes once it has been sealed. Set when:
+    ///   * A new top-level Txn opens *above* this one in the chain
+    ///     (predecessor seal at `beginTxn` time), or
+    ///   * `Txn.commit` slow path runs on a Txn with writes that
+    ///     never had a successor open above it (seal-then-bless).
+    /// Stays `null` for savepoints (they merge into the parent's
+    /// overlay before any chain-level seal can fire) and for top-
+    /// level Txns whose overlay was empty at seal time (no Layer is
+    /// allocated for empty writes — see the seal-only-if-non-empty
+    /// invariant in `beginTxn`).
+    /// When non-null, the read walk uses `Layer.get` for this node
+    /// and the mutable `overlay` is empty.
+    sealed: ?*Layer = null,
     /// The currently-open savepoint child, if any. LIFO: at most one.
     open_child: ?*Txn,
     /// Set when any read in this Txn (or in one of its savepoints)
@@ -1176,6 +1205,16 @@ pub const Txn = struct {
         return t;
     }
 
+    /// Phase 2b: at each chain node the live entries are in exactly
+    /// one place — the sealed Layer if a successor has opened (or
+    /// a solo commit slow path just sealed), otherwise the mutable
+    /// overlay. Same `StringHashMapUnmanaged(OverlayEntry)` shape on
+    /// both sides, so the read walk picks the right pointer once per
+    /// node and treats it uniformly.
+    inline fn nodeEntriesLocked(t: *const Txn) *const std.StringHashMapUnmanaged(OverlayEntry) {
+        return if (t.sealed) |layer| &layer.entries else &t.overlay.entries;
+    }
+
     /// Resolve this tenant's DBI, caching it on the top-level Txn so
     /// the per-op `manifest.lookupDbi` (dbis_lock + hashmap probe)
     /// runs once per batch instead of once per get. Caller must hold
@@ -1212,6 +1251,13 @@ pub const Txn = struct {
         self.tenant_state.lock.lock();
         defer self.tenant_state.lock.unlock();
         if (self.open_child != null) return error.SavepointStillOpen;
+        // Phase 2b tripwire: a sealed Txn means a successor top-level
+        // Txn opened above this one — its lease holder has moved on
+        // and this Txn's writes are frozen. A `put` here would land
+        // in a buffer no read consults (reads route through `sealed`)
+        // and would silently lose data. The lease + dispatch_lock
+        // protocol forbids it; catch the violation in debug.
+        std.debug.assert(self.sealed == null);
         // Per-store memory cap. Conservative — counts main_overlay +
         // this Txn's overlay + the new bytes, no dedup credit. The
         // check has to happen *before* putLocked mutates the overlay
@@ -1231,6 +1277,7 @@ pub const Txn = struct {
         self.tenant_state.lock.lock();
         defer self.tenant_state.lock.unlock();
         if (self.open_child != null) return error.SavepointStillOpen;
+        std.debug.assert(self.sealed == null);
         const existed = try self.keyExistsLocked(key);
         self.overlay.tombstoneLocked(key);
         self.manifest.metrics.recordDelete();
@@ -1265,7 +1312,7 @@ pub const Txn = struct {
         var cur: ?*Txn = self;
         var in_predecessor = false;
         while (cur) |t| {
-            if (t.overlay.entries.get(key)) |entry| {
+            if (t.nodeEntriesLocked().get(key)) |entry| {
                 if (in_predecessor) self.markSawSpeculationLocked();
                 switch (entry) {
                     .value => |v| return try allocator.dupe(u8, v),
@@ -1313,7 +1360,7 @@ pub const Txn = struct {
         var cur: ?*Txn = self;
         var in_predecessor = false;
         while (cur) |t| {
-            if (t.overlay.entries.get(key)) |entry| {
+            if (t.nodeEntriesLocked().get(key)) |entry| {
                 if (in_predecessor) self.markSawSpeculationLocked();
                 return switch (entry) {
                     .value => true,
@@ -1365,7 +1412,7 @@ pub const Txn = struct {
         var cur: ?*Txn = self;
         var in_predecessor = false;
         while (cur) |t| {
-            const inserted = absorbOverlayLocked(self.manifest.allocator, &t.overlay, prefix, &dedup, &ordered_keys);
+            const inserted = absorbEntriesLocked(self.manifest.allocator, t.nodeEntriesLocked(), prefix, &dedup, &ordered_keys);
             if (in_predecessor and inserted) self.markSawSpeculationLocked();
             if (t.parent) |p| {
                 cur = p;
@@ -1374,11 +1421,11 @@ pub const Txn = struct {
                 in_predecessor = true;
             }
         }
-        _ = absorbOverlayLocked(self.manifest.allocator, &self.tenant_state.main_overlay, prefix, &dedup, &ordered_keys);
+        _ = absorbEntriesLocked(self.manifest.allocator, &self.tenant_state.main_overlay.entries, prefix, &dedup, &ordered_keys);
         // draining_overlay sits below main_overlay (already absorbed,
         // so it wins collisions) and above LMDB.
         if (self.tenant_state.draining_active)
-            _ = absorbOverlayLocked(self.manifest.allocator, &self.tenant_state.draining_overlay, prefix, &dedup, &ordered_keys);
+            _ = absorbEntriesLocked(self.manifest.allocator, &self.tenant_state.draining_overlay.entries, prefix, &dedup, &ordered_keys);
 
         // Materialize sorted slice.
         var entries: std.ArrayListUnmanaged(TxnPrefixCursor.Entry) = .empty;
@@ -1574,6 +1621,11 @@ pub const Txn = struct {
             .chain_prev = null,
             .chain_next = null,
             .overlay = Overlay.init(self.manifest.allocator),
+            // Savepoints never reach the chain-level seal point
+            // (they merge into their parent's overlay at commit, or
+            // are freed at rollback, both before any successor top-
+            // level Txn can open).
+            .sealed = null,
             .open_child = null,
             .saw_speculation = false,
         };
@@ -1611,7 +1663,13 @@ pub const Txn = struct {
             //
             // Slow path — normal commit: must be chain head, drain
             // overlay into main_overlay, advance head.
-            const fast_path = self.overlay.entries.count() == 0 and !self.saw_speculation;
+            // Phase 2b: "writes empty" must check both representations.
+            // A predecessor sealed by `beginTxn` only allocates a Layer
+            // when its overlay was non-empty, so `sealed != null` ⇒
+            // had writes; `sealed == null` ⇒ writes (if any) still
+            // live in the mutable overlay.
+            const had_writes = self.sealed != null or self.overlay.entries.count() > 0;
+            const fast_path = !had_writes and !self.saw_speculation;
             if (fast_path) {
                 if (self.chain_prev) |prev| prev.chain_next = self.chain_next;
                 if (self.chain_next) |next| next.chain_prev = self.chain_prev;
@@ -1619,7 +1677,26 @@ pub const Txn = struct {
                 if (ts.chain_tail == self) ts.chain_tail = self.chain_prev;
             } else {
                 if (ts.chain_head != self) return error.NotChainHead;
-                Overlay.moveInto(&self.overlay, &ts.main_overlay);
+                // Slow path = today's "bless". Two sub-cases:
+                //   * Predecessor of some later Txn: `sealed` already
+                //     holds the writes (sealed at the successor's
+                //     `beginTxn`). Drain the Layer into main_overlay
+                //     and release it.
+                //   * Solo / current writer: writes live in `overlay`.
+                //     Seal now (so the bless step goes through the
+                //     same Layer-mediated path uniformly), then drain.
+                //     Empty-overlay slow path (saw_speculation=true
+                //     with no writes) skips the seal — there is no
+                //     data to bless.
+                if (self.sealed == null and self.overlay.entries.count() > 0) {
+                    self.sealed = self.overlay.sealLocked(ts.next_layer_id);
+                    ts.next_layer_id += 1;
+                }
+                if (self.sealed) |layer| {
+                    layer.drainIntoOverlay(&ts.main_overlay);
+                    layer.release();
+                    self.sealed = null;
+                }
                 if (self.chain_next) |next| {
                     next.chain_prev = null;
                     ts.chain_head = next;
@@ -1696,22 +1773,40 @@ pub const Txn = struct {
             rv.abort();
             self.read_view = null;
         }
+        // Phase 2b: a sealed Layer holds this Txn's writes if a
+        // successor opened above it (or a solo commit slow path
+        // sealed-then-was-cancelled, which doesn't occur today but
+        // the unconditional release stays correct regardless). The
+        // 1→0 transition frees every key/value buffer; the unsealed
+        // overlay below still gets `deinit`'d to free any retained
+        // hashmap capacity (its entries map was moved out at seal,
+        // so the iterate-and-free in deinit is a no-op on entries
+        // and only releases the map's backing storage).
+        if (self.sealed) |layer| {
+            layer.release();
+            self.sealed = null;
+        }
         self.overlay.deinit();
         self.manifest.allocator.destroy(self);
     }
 };
 
-/// Add prefix-matching entries from `ov` into `dedup`, transferring
-/// ownership of newly-cloned key bytes into `ordered_keys`. Caller
-/// owns the dedup map and the ordered_keys list; both are freed by
-/// the caller. Closer-to-cursor layers should be called first; entries
-/// already in `dedup` are skipped. Returns true iff at least one
-/// prefix-matching entry was actually inserted (not deduped against
-/// a closer layer) — used by `Txn.scanPrefix` to detect whether a
-/// chain-predecessor contributed to the merged result.
-fn absorbOverlayLocked(
+/// Add prefix-matching entries from `entries` into `dedup`,
+/// transferring ownership of newly-cloned key bytes into
+/// `ordered_keys`. Caller owns the dedup map and the ordered_keys
+/// list; both are freed by the caller. Closer-to-cursor layers should
+/// be called first; entries already in `dedup` are skipped. Returns
+/// true iff at least one prefix-matching entry was actually inserted
+/// (not deduped against a closer layer) — used by `Txn.scanPrefix` to
+/// detect whether a chain-predecessor contributed to the merged
+/// result.
+///
+/// Phase 2b: takes the raw entries map by pointer so the same routine
+/// absorbs both sealed `Layer.entries` and mutable `Overlay.entries`
+/// — they share `StringHashMapUnmanaged(OverlayEntry)` shape.
+fn absorbEntriesLocked(
     allocator: std.mem.Allocator,
-    ov: *Overlay,
+    entries: *const std.StringHashMapUnmanaged(OverlayEntry),
     prefix: []const u8,
     dedup: *std.StringHashMapUnmanaged(?[]u8),
     ordered_keys: *std.ArrayListUnmanaged([]u8),
@@ -1724,24 +1819,24 @@ fn absorbOverlayLocked(
     // replays from durable watermark," so OOM in scan setup means we
     // crash hard and the host restarts.
     var inserted_any = false;
-    var it = ov.entries.iterator();
+    var it = entries.iterator();
     while (it.next()) |e| {
         const k = e.key_ptr.*;
         if (!std.mem.startsWith(u8, k, prefix)) continue;
         const gop = dedup.getOrPut(allocator, k) catch
-            @panic("OOM in absorbOverlayLocked.getOrPut");
+            @panic("OOM in absorbEntriesLocked.getOrPut");
         if (gop.found_existing) continue;
         const key_copy = allocator.dupe(u8, k) catch
-            @panic("OOM duping key in absorbOverlayLocked");
+            @panic("OOM duping key in absorbEntriesLocked");
         const val_copy: ?[]u8 = switch (e.value_ptr.*) {
             .value => |v| allocator.dupe(u8, v) catch
-                @panic("OOM duping value in absorbOverlayLocked"),
+                @panic("OOM duping value in absorbEntriesLocked"),
             .tombstone => null,
         };
         gop.key_ptr.* = key_copy;
         gop.value_ptr.* = val_copy;
         ordered_keys.append(allocator, key_copy) catch
-            @panic("OOM appending to ordered_keys in absorbOverlayLocked");
+            @panic("OOM appending to ordered_keys in absorbEntriesLocked");
         inserted_any = true;
     }
     return inserted_any;
@@ -1903,11 +1998,36 @@ pub const StoreLease = struct {
     /// Open a new top-level Txn at the tail of this tenant's chain.
     /// Reads through the Txn see its own writes + older chain entries
     /// + the tenant's main_overlay + LMDB.
+    ///
+    /// Phase 2b: opening a new tail also **seals the previous tail**'s
+    /// mutable overlay into an immutable Layer (if it has writes).
+    /// The protocol invariant — only the current lease holder writes
+    /// to a Txn, and the previous lease must have released before this
+    /// call could acquire the dispatch lock — makes this safe: no
+    /// thread is racing puts against the seal.
     pub fn beginTxn(self: *StoreLease) !*Txn {
         try self.manifest.checkAlive();
         const ts = self.tenant_state;
         ts.lock.lock();
         defer ts.lock.unlock();
+
+        // Seal the predecessor's writes (if any) before linking the
+        // new tail. Empty-overlay predecessors stay unsealed —
+        // `sealed` remains null and reads short-circuit through the
+        // empty overlay map; no Layer allocated for a no-op Txn.
+        //
+        // A predecessor may *already* be sealed: if a fast-path Txn
+        // sat above this one and spliced itself out (read-only,
+        // speculation-free), the seal performed at that fast-path
+        // open is sticky. Skip in that case — the writes are already
+        // in the Layer and re-sealing would double-seal an empty
+        // overlay.
+        if (ts.chain_tail) |prev| {
+            if (prev.sealed == null and prev.overlay.entries.count() > 0) {
+                prev.sealed = prev.overlay.sealLocked(ts.next_layer_id);
+                ts.next_layer_id += 1;
+            }
+        }
 
         const txn = self.manifest.allocator.create(Txn) catch
             @panic("OOM allocating Txn in beginTxn");
@@ -1919,6 +2039,7 @@ pub const StoreLease = struct {
             .chain_prev = ts.chain_tail,
             .chain_next = null,
             .overlay = Overlay.init(self.manifest.allocator),
+            .sealed = null,
             .open_child = null,
             .saw_speculation = false,
         };
@@ -2589,6 +2710,173 @@ test "Txn: top-level rollback cascades to successors" {
     try testing.expectEqualStrings("1", got);
     try testing.expect((try s.get(testing.allocator, "b")) == null);
     try testing.expect((try s.get(testing.allocator, "c")) == null);
+}
+
+// ── Phase 2b: seal-at-beginTxn behaviour ──────────────────────────────
+
+test "Phase 2b: predecessor with writes is sealed when a successor opens" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+
+    var t1 = try h.quickTxn(1);
+    try t1.put("a", "1");
+    // Pre-successor: t1 still mutable; sealed is null.
+    try testing.expect(t1.sealed == null);
+
+    var t2 = try h.quickTxn(1);
+    // Opening t2 sealed t1's overlay into a Layer.
+    try testing.expect(t1.sealed != null);
+    try testing.expectEqual(@as(usize, 0), t1.overlay.entries.count());
+    try testing.expectEqual(@as(usize, 1), t1.sealed.?.count());
+    // t2 reads through the sealed predecessor.
+    const got = (try t2.get(testing.allocator, "a")).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("1", got);
+
+    t2.rollback();
+    t1.rollback();
+}
+
+test "Phase 2b: empty predecessor stays unsealed; no Layer allocated" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+
+    var t1 = try h.quickTxn(1); // no writes
+    var t2 = try h.quickTxn(1);
+    // Empty predecessor → still unsealed (no Layer allocated for a
+    // no-op Txn; the read walk short-circuits through the empty
+    // overlay map).
+    try testing.expect(t1.sealed == null);
+    try testing.expectEqual(@as(usize, 0), t1.overlay.entries.count());
+    t2.rollback();
+    t1.rollback();
+}
+
+test "Phase 2b: tombstones survive seal; successor sees deletion" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+
+    // Get a durable value under the chain so the tombstone has
+    // something to shadow.
+    {
+        var t = try h.quickTxn(1);
+        try t.put("k", "durable");
+        try t.commit();
+        try h.manifest.flush();
+    }
+    var t1 = try h.quickTxn(1);
+    _ = try t1.delete("k");
+    var t2 = try h.quickTxn(1);
+    try testing.expect(t1.sealed != null);
+    // t2 reads through Layer.get → tombstone → returns null without
+    // descending to main_overlay / LMDB.
+    try testing.expect((try t2.get(testing.allocator, "k")) == null);
+    t2.rollback();
+    t1.rollback();
+}
+
+test "Phase 2b: fast-path commit leaves sealed predecessor intact (no double-seal)" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+
+    var t_writer = try h.quickTxn(1);
+    try t_writer.put("k", "v");
+    var t_ro = try h.quickTxn(1); // sealed t_writer on open
+    try testing.expect(t_writer.sealed != null);
+    const layer_before = t_writer.sealed.?;
+    try t_ro.commit(); // fast path splices t_ro out; t_writer.sealed unchanged
+
+    // Open another Txn — predecessor t_writer is already sealed; the
+    // beginTxn seal step must NOT re-seal (would double-allocate and
+    // strand the original Layer).
+    var t_after = try h.quickTxn(1);
+    try testing.expect(t_writer.sealed != null);
+    try testing.expect(t_writer.sealed.? == layer_before);
+
+    t_after.rollback();
+    t_writer.rollback();
+}
+
+test "Phase 2b: slow-path commit of a sealed Txn drains Layer into main_overlay" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+
+    var t1 = try h.quickTxn(1);
+    try t1.put("a", "1");
+    try t1.put("b", "2");
+    var t2 = try h.quickTxn(1);
+    try testing.expect(t1.sealed != null);
+
+    // Commit t1 (chain head). Slow path: sealed.drainIntoOverlay →
+    // main_overlay. After commit, t1 is freed, sealed Layer is
+    // released (it transferred ownership of entries to main_overlay).
+    try t1.commit();
+
+    const ts = h.manifest.tenants.get(1).?;
+    try testing.expectEqual(@as(usize, 2), ts.main_overlay.entries.count());
+    // t2 still reads through main_overlay now (its sealed predecessor
+    // is gone).
+    const a = (try t2.get(testing.allocator, "a")).?;
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings("1", a);
+
+    t2.rollback();
+}
+
+test "Phase 2b: rollback cascade releases sealed Layers (no leaks)" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+
+    var t1 = try h.quickTxn(1);
+    try t1.put("a", "1");
+    var t2 = try h.quickTxn(1); // seals t1
+    try t2.put("b", "2");
+    var t3 = try h.quickTxn(1); // seals t2
+    try t3.put("c", "3");
+    try testing.expect(t1.sealed != null);
+    try testing.expect(t2.sealed != null);
+    try testing.expect(t3.sealed == null); // still tail
+
+    // Roll back t1: cascade frees t1 (sealed), t2 (sealed), t3
+    // (unsealed). GPA in the testing allocator catches any leak.
+    t1.rollback();
+
+    const ts = h.manifest.tenants.get(1).?;
+    try testing.expect(ts.chain_head == null);
+    try testing.expect(ts.chain_tail == null);
+}
+
+test "Phase 2b: next_layer_id is monotone per tenant" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+
+    var t1 = try h.quickTxn(1);
+    try t1.put("a", "1");
+    var t2 = try h.quickTxn(1); // seals t1 → id 0
+    try t2.put("b", "2");
+    var t3 = try h.quickTxn(1); // seals t2 → id 1
+    try testing.expectEqual(@as(u64, 0), t1.sealed.?.id);
+    try testing.expectEqual(@as(u64, 1), t2.sealed.?.id);
+    const ts = h.manifest.tenants.get(1).?;
+    try testing.expectEqual(@as(u64, 2), ts.next_layer_id);
+
+    t3.rollback();
+    t2.rollback();
+    t1.rollback();
 }
 
 test "Txn: commit must be chain head" {
