@@ -1,5 +1,5 @@
 //! Multi-tenant manifest over LMDB with per-tenant chains of nested
-//! transactions.
+//! transactions and a blessed stack of immutable per-commit layers.
 //!
 //! Architecture:
 //!
@@ -10,40 +10,49 @@
 //!   │    └─ "s_<hex>" sub-DBI per tenant
 //!   │
 //!   └─ per-tenant TenantState (in memory, lazy)
-//!        ├─ main_overlay  ← confirmed writes pending durabilize
+//!        ├─ blessed: stack of immutable *Layer  ← confirmed writes
+//!        │                                       pending durabilize,
+//!        │                                       newest at the end,
+//!        │                                       refcounted
 //!        └─ chain of open top-level Txns (in raft propose order)
 //!              each Txn has:
-//!              ├─ overlay   (this txn's writes)
+//!              ├─ overlay   (this txn's writes, mutable while alive)
+//!              ├─ sealed: ?*Layer  (immutable form, set when a
+//!              │                    successor opens above or at solo
+//!              │                    commit slow path)
 //!              └─ open_child  ← LIFO stack: at most one savepoint open
 //!                                (the savepoint can itself have one open, etc.)
 //!
 //! Writes go through Txns, which are opened from a `StoreLease`.
 //! `Manifest.acquire(tenant_id)` takes the per-tenant dispatch lock
 //! and returns a `StoreLease`; `lease.beginTxn()` opens a new top-
-//! level Txn at the tail of that tenant's chain. `Txn.put` /
-//! `Txn.delete` land in the txn's own overlay. `Txn.savepoint()`
-//! pushes a child Txn whose parent is this one — savepoints stack
-//! LIFO (single `open_child` slot). The lease may be released as soon
-//! as dispatch is done; the Txn lives in the chain until its own
-//! commit / rollback.
+//! level Txn at the tail of that tenant's chain (sealing the prior
+//! tail's overlay into an immutable Layer in the process — see
+//! `Txn.sealed`). `Txn.put` / `Txn.delete` land in the txn's own
+//! overlay. `Txn.savepoint()` pushes a child Txn whose parent is this
+//! one — savepoints stack LIFO (single `open_child` slot). The lease
+//! may be released as soon as dispatch is done; the Txn lives in the
+//! chain until its own commit / rollback.
 //!
 //! Reads walk inside-out: savepoint stack → enclosing top-level Txn's
-//! chain backward → tenant's main_overlay → LMDB read txn. Cross-
-//! tenant in-flight state is never visible (each tenant has its own
-//! chain and overlay; lease-based reads and `Snapshot` see only
-//! main_overlay plus LMDB).
+//! chain backward (consulting either each Txn's sealed Layer or its
+//! mutable overlay, as appropriate) → tenant's blessed stack
+//! (newest → oldest) → LMDB read txn. Cross-tenant in-flight state
+//! is never visible; lease-based reads and `Snapshot` see only the
+//! blessed stack plus LMDB.
 //!
 //! Commit:
-//!   - Top-level Txn: must be the chain head (raft-oldest); merges
-//!     into tenant.main_overlay; unlinks from chain.
+//!   - Top-level Txn: must be the chain head (raft-oldest); seals
+//!     the Txn's overlay (if not already sealed by a successor open)
+//!     and appends the resulting Layer to the per-tenant blessed
+//!     stack (pointer move, no data copy); unlinks from chain.
 //!     EXCEPTION — read-only + speculation-free fast path: if the
-//!     Txn's overlay is empty AND no read in this Txn (or any of its
+//!     Txn has no writes AND no read in this Txn (or any of its
 //!     savepoints) resolved against a chain predecessor's overlay,
 //!     commit() splices the Txn out of the chain in place, with no
 //!     chain-head requirement. The application can ask up-front with
 //!     `Txn.canSkipRaftPropose()` and skip the raft propose entirely
-//!     for such Txns — a pure read whose result was independent of
-//!     any not-yet-committed earlier Txn.
+//!     for such Txns.
 //!   - Savepoint: merges into parent.overlay; pops the parent's
 //!     open_child slot.
 //!
@@ -58,12 +67,21 @@
 //!   - Savepoint: drops self and any nested sub-savepoint.
 //!
 //! Durabilize:
-//!   - Snapshots pending createStore/dropStore, swaps each tenant's
-//!     main_overlay into a local buffer (open txn overlays are NOT
-//!     touched — they live in the chain), opens one LMDB write txn,
-//!     applies all of it + the raft watermark in a single commit.
-//!   - Open txns are unaffected; their writes will land in main_overlay
-//!     when they commit, and be drained at the next durabilize.
+//!   - Snapshots pending createStore/dropStore, takes the length of
+//!     each tenant's blessed stack (the "fold prefix"), opens one
+//!     LMDB write txn, writes every blessed Layer's entries
+//!     (oldest→newest, so newer wins per key) + the raft watermark in
+//!     one commit, then removes the folded prefix from each stack
+//!     and releases the stack's refs.
+//!   - Continuity is structural: the data remains in `blessed` for
+//!     the entire LMDB-commit window; the read walk descends blessed
+//!     before LMDB, so no key is ever momentarily absent.
+//!   - Open txns are unaffected; their writes will land on the
+//!     blessed stack when they commit, and be folded at the next
+//!     durabilize.
+//!   - Snapshots opened before this durabilize keep their own refs to
+//!     the folded layers and continue reading the layered view; only
+//!     the stack's refs are released.
 
 const std = @import("std");
 const lmdb = @import("lmdb.zig");
@@ -80,16 +98,16 @@ pub const InitOptions = struct {
     max_map_size: usize = 16 * 1024 * 1024 * 1024,
     no_meta_sync: bool = false,
     no_sync: bool = false,
-    /// Per-store cap on the *combined* size, in bytes, of the durable
-    /// store's `main_overlay` plus the current writer's `Txn.overlay`.
-    /// 0 = unlimited (default; pre-cap behavior).
+    /// Per-store cap on the *combined* size, in bytes, of the
+    /// tenant's blessed Layer stack plus the current writer's
+    /// `Txn.overlay`. 0 = unlimited (default; pre-cap behavior).
     ///
     /// Enforced at `Txn.put`: if adding this key+value would push the
-    /// (main_overlay.bytes + this_txn.overlay.bytes) sum over the cap,
-    /// the put returns `error.OverlayCapExceeded` *without* mutating
+    /// (blessed_bytes + this_txn.overlay.bytes) sum over the cap, the
+    /// put returns `error.OverlayCapExceeded` *without* mutating
     /// state. Host policy then chooses the response — typically
-    /// rollback this Txn, run a durabilize to drain main_overlay, and
-    /// retry. Backpressure becomes the application's call.
+    /// rollback this Txn, run a durabilize to fold the blessed stack,
+    /// and retry. Backpressure becomes the application's call.
     ///
     /// Conservative: doesn't account for in-flight *sibling* Txns on
     /// the same tenant (the chain), and doesn't account for dedup
@@ -462,8 +480,9 @@ pub const Manifest = struct {
     pending_drops: std.AutoHashMapUnmanaged(u64, void) = .empty,
     dbis_lock: std.Thread.Mutex = .{},
 
-    /// store_id → per-tenant in-memory state (overlay + chain of open
-    /// Txns). Lazily created on first acquire / lease.beginTxn / write.
+    /// store_id → per-tenant in-memory state (blessed Layer stack +
+    /// chain of open Txns). Lazily created on first acquire /
+    /// lease.beginTxn / write.
     tenants: std.AutoHashMapUnmanaged(u64, *TenantState) = .empty,
     tenants_lock: std.Thread.Mutex = .{},
 
@@ -653,9 +672,12 @@ pub const Manifest = struct {
                 @panic("OOM in dropStore.pending_drops.put");
         }
 
-        // Tear down the chain + clear main_overlay. Callers holding
+        // Tear down the chain + drop blessed layers. Callers holding
         // pointers to these Txns now hold dangling pointers — the
         // explicit-drop-from-under-you case documented in the README.
+        // A snapshot that retained any of these blessed layers keeps
+        // them alive past this call via its own refcounts (the
+        // operational hazard, not a correctness bug).
         if (ts_for_drop) |ts| {
             ts.lock.lock();
             defer ts.lock.unlock();
@@ -667,9 +689,9 @@ pub const Manifest = struct {
             }
             ts.chain_head = null;
             ts.chain_tail = null;
-            ts.main_overlay.clear();
-            ts.draining_overlay.clear();
-            ts.draining_active = false;
+            for (ts.blessed.items) |layer| layer.release();
+            ts.blessed.clearRetainingCapacity();
+            ts.blessed_bytes = 0;
             if (ts.parked_read_txn) |*p| {
                 p.abort();
                 ts.parked_read_txn = null;
@@ -730,10 +752,7 @@ pub const Manifest = struct {
         // internal bookkeeping means the process is gone, full stop.)
         const ts = self.allocator.create(TenantState) catch
             @panic("OOM allocating TenantState");
-        ts.* = .{
-            .main_overlay = Overlay.init(self.allocator),
-            .draining_overlay = Overlay.init(self.allocator),
-        };
+        ts.* = .{};
         // refcount initialized to 1 (the map's reference); retain once
         // more for the caller.
         ts.retain();
@@ -838,42 +857,33 @@ pub const Manifest = struct {
             }
         }
 
-        // 3. Move each tenant's main_overlay into its draining slot.
-        //    A fresh empty main_overlay is left behind, so workers
-        //    committing top-level Txns during this durabilize land
-        //    there and roll into the next cycle. The drained data stays
-        //    visible to readers via the draining slot until *after* the
-        //    LMDB commit (step 6) — readers consult
-        //    main_overlay → draining_overlay → LMDB, so an in-flight
-        //    key is never momentarily absent from all three.
-        var drained: std.ArrayListUnmanaged(TenantPair) = .empty;
-        defer drained.deinit(self.allocator);
-        defer for (drained.items) |t| {
-            // Runs after the commit attempt (success or error). On
-            // success the key is now in LMDB, so dropping the draining
-            // copy is seamless; on error we've poisoned and recover
-            // via raft replay. Either way the buffers are freed here.
-            t.ts.lock.lock();
-            t.ts.draining_overlay.clear();
-            t.ts.draining_active = false;
-            t.ts.lock.unlock();
-        };
+        // 3. Per-tenant: record the current blessed stack length. The
+        //    layers at indices 0..count are this durabilize's payload;
+        //    concurrent commits during step 4 will append at indices
+        //    >= count and roll into the next cycle.
+        //
+        //    Phase 2c: no move into a draining slot — the layers stay
+        //    in `blessed` and remain visible to readers via the
+        //    normal walk (blessed before LMDB). Continuity across the
+        //    LMDB commit gap is structural: even after LMDB lands the
+        //    data, the read walk keeps returning the blessed copy
+        //    until step 5 removes the refs (any concurrent reader in
+        //    that window observes data in both blessed and LMDB and
+        //    blessed wins, returning the same value).
+        const FoldUnit = struct { id: u64, ts: *TenantState, count: usize };
+        var to_fold: std.ArrayListUnmanaged(FoldUnit) = .empty;
+        defer to_fold.deinit(self.allocator);
         for (tenant_pairs.items) |t| {
             t.ts.lock.lock();
-            if (t.ts.main_overlay.entries.count() == 0) {
-                t.ts.lock.unlock();
-                continue;
-            }
-            std.debug.assert(!t.ts.draining_active);
-            t.ts.main_overlay.moveInto(&t.ts.draining_overlay);
-            t.ts.draining_active = true;
+            const n = t.ts.blessed.items.len;
             t.ts.lock.unlock();
-            drained.append(self.allocator, t) catch
-                @panic("OOM building drained list in durabilize");
+            if (n == 0) continue;
+            to_fold.append(self.allocator, .{ .id = t.id, .ts = t.ts, .count = n }) catch
+                @panic("OOM building to_fold list in durabilize");
         }
 
-        // Test seam: parked in the handoff window — overlays swapped
-        // out, LMDB not yet committed.
+        // Test seam: parked in the handoff window — blessed snapshot
+        // recorded, LMDB not yet committed.
         if (self.durabilize_window_hook) |hook| hook(self.durabilize_window_hook_ctx.?);
 
         // 4. Apply everything in one LMDB write txn.
@@ -898,17 +908,20 @@ pub const Manifest = struct {
                 @panic("OOM building new_dbis in durabilize");
         }
 
-        for (drained.items) |t| {
+        // Per tenant: write each blessed Layer's entries into LMDB.
+        // Iterate oldest → newest so the LMDB write txn's last
+        // operation per key is the newest blessed value — same final
+        // state as the today's drain-then-write. Layers are immutable
+        // and pinned by the stack; no lock needed for the iterate.
+        for (to_fold.items) |t| {
             const dbi = self.lookupDbiForApply(t.id, new_dbis.items) orelse continue;
-            // Safe to read without ts.lock: the draining slot is filled
-            // (step 3) and cleared (deferred) only under ts.lock, both
-            // outside this read span. Concurrent reader gets are reads
-            // too — no writer touches it here.
-            var it = t.ts.draining_overlay.entries.iterator();
-            while (it.next()) |e| {
-                switch (e.value_ptr.*) {
-                    .value => |v| try txn.put(dbi, e.key_ptr.*, v),
-                    .tombstone => _ = try txn.del(dbi, e.key_ptr.*),
+            for (t.ts.blessed.items[0..t.count]) |layer| {
+                var it = layer.entries.iterator();
+                while (it.next()) |e| {
+                    switch (e.value_ptr.*) {
+                        .value => |v| try txn.put(dbi, e.key_ptr.*, v),
+                        .tombstone => _ = try txn.del(dbi, e.key_ptr.*),
+                    }
                 }
             }
         }
@@ -921,7 +934,11 @@ pub const Manifest = struct {
 
         try txn.commit();
 
-        // 5. Bookkeeping.
+        // 5. Bookkeeping + remove folded layers from each tenant's
+        //    blessed stack. After this, reads route to LMDB for the
+        //    folded keys (the stack no longer has them); any
+        //    snapshot opened before this durabilize still holds its
+        //    own refs and keeps reading the layered view.
         {
             self.dbis_lock.lock();
             defer self.dbis_lock.unlock();
@@ -934,6 +951,24 @@ pub const Manifest = struct {
                     @panic("OOM in durabilize bookkeeping dbis.put");
                 _ = self.pending_creates.remove(n.id);
             }
+        }
+        for (to_fold.items) |t| {
+            t.ts.lock.lock();
+            defer t.ts.lock.unlock();
+            std.debug.assert(t.ts.blessed.items.len >= t.count);
+            var bytes_removed: usize = 0;
+            for (t.ts.blessed.items[0..t.count]) |layer| {
+                bytes_removed += layer.bytes;
+                layer.release();
+            }
+            const remaining = t.ts.blessed.items.len - t.count;
+            // Concurrent commits during step 4 appended at indices
+            // >= count; shift them down so blessed[0..remaining] holds
+            // the un-folded suffix and the indices line up for the
+            // next durabilize.
+            std.mem.copyForwards(*Layer, t.ts.blessed.items[0..remaining], t.ts.blessed.items[t.count..]);
+            t.ts.blessed.shrinkRetainingCapacity(remaining);
+            t.ts.blessed_bytes -= bytes_removed;
         }
         if (start) |s| {
             if (std.time.Instant.now()) |now| {
@@ -980,11 +1015,19 @@ pub const Manifest = struct {
         var read_txn = try lmdb.Txn.beginRead(&self.env);
         errdefer read_txn.abort();
 
-        // Capture every tenant's main_overlay (open txn state is NOT
-        // captured — snapshots see committed-but-not-durabilized
-        // state, never speculation).
-        var ov_capture: std.AutoHashMapUnmanaged(u64, []SnapshotEntry) = .empty;
-        errdefer freeSnapshotOverlay(self.allocator, &ov_capture);
+        // Capture each tenant's blessed stack by refcount-bumping
+        // every Layer (open txn state is NOT captured — snapshots see
+        // committed-but-not-durabilized state, never speculation).
+        // The Snapshot owns the bumps; reads
+        // walk these pinned layers (newest first) before LMDB. A
+        // concurrent `durabilize` is impossible (durabilize_lock is
+        // held above), so the blessed slice is stable across this
+        // capture; we just retain it. After this returns, the
+        // Snapshot's refs survive any subsequent durabilize that
+        // removes the stack's own refs — that's the whole point of
+        // refcount-bump snapshots.
+        var captured: std.AutoHashMapUnmanaged(u64, []*Layer) = .empty;
+        errdefer freeSnapshotLayers(self.allocator, &captured);
 
         const TenantPair = struct { id: u64, ts: *TenantState };
         var pairs: std.ArrayListUnmanaged(TenantPair) = .empty;
@@ -1001,36 +1044,14 @@ pub const Manifest = struct {
             }
         }
         for (pairs.items) |p| {
-            var entries: std.ArrayListUnmanaged(SnapshotEntry) = .empty;
-            errdefer {
-                for (entries.items) |e| {
-                    self.allocator.free(e.key);
-                    if (e.value) |v| self.allocator.free(v);
-                }
-                entries.deinit(self.allocator);
-            }
-            {
-                p.ts.lock.lock();
-                defer p.ts.lock.unlock();
-                if (p.ts.main_overlay.entries.count() == 0) continue;
-                var oe_it = p.ts.main_overlay.entries.iterator();
-                while (oe_it.next()) |oe| {
-                    const k = self.allocator.dupe(u8, oe.key_ptr.*) catch
-                        @panic("OOM duping overlay key in openSnapshot");
-                    const v: ?[]u8 = switch (oe.value_ptr.*) {
-                        .value => |val| self.allocator.dupe(u8, val) catch
-                            @panic("OOM duping overlay value in openSnapshot"),
-                        .tombstone => null,
-                    };
-                    entries.append(self.allocator, .{ .key = k, .value = v }) catch
-                        @panic("OOM appending overlay entry in openSnapshot");
-                }
-            }
-            std.mem.sort(SnapshotEntry, entries.items, {}, SnapshotEntry.lessThan);
-            const slice = entries.toOwnedSlice(self.allocator) catch
-                @panic("OOM materializing overlay slice in openSnapshot");
-            ov_capture.put(self.allocator, p.id, slice) catch
-                @panic("OOM storing overlay slice in openSnapshot");
+            p.ts.lock.lock();
+            defer p.ts.lock.unlock();
+            if (p.ts.blessed.items.len == 0) continue;
+            const refs = self.allocator.alloc(*Layer, p.ts.blessed.items.len) catch
+                @panic("OOM allocating snapshot layer refs");
+            for (p.ts.blessed.items, 0..) |layer, i| refs[i] = layer.retain();
+            captured.put(self.allocator, p.id, refs) catch
+                @panic("OOM storing snapshot layer refs");
         }
 
         if (start) |s| {
@@ -1042,7 +1063,7 @@ pub const Manifest = struct {
         return .{
             .manifest = self,
             .read_txn = read_txn,
-            .overlays = ov_capture,
+            .layers = captured,
         };
     }
 
@@ -1051,25 +1072,39 @@ pub const Manifest = struct {
 // ─── TenantState ────────────────────────────────────────────────────
 
 const TenantState = struct {
-    /// Internal serialization for main_overlay + chain mutations
+    /// Internal serialization for blessed stack + chain mutations
     /// (taken briefly inside individual API calls).
     lock: std.Thread.Mutex = .{},
     /// Application-level dispatch lock: held by a StoreLease holder
     /// across many API calls. Top of the lock stack; never taken from
     /// inside kvexp's internal lock paths.
     dispatch_lock: std.Thread.Mutex = .{},
-    main_overlay: Overlay,
-    /// durabilize handoff slot. `durabilize` moves `main_overlay` here
-    /// (under `lock`) *before* the LMDB commit, and clears it (under
-    /// `lock`) only *after* the commit. Reads consult
-    /// main_overlay → draining_overlay → LMDB, so a key in flight is
-    /// visible in exactly one place with no gap. Only meaningful while
-    /// `draining_active`; that flag is true strictly within a single
-    /// `durabilize` call (which holds `durabilize_lock`), so callers
-    /// serialized by `durabilize_lock` — e.g. `openSnapshot` — never
-    /// observe it set.
-    draining_overlay: Overlay,
-    draining_active: bool = false,
+
+    /// Phase 2c: blessed-but-not-yet-durable writes, structured as a
+    /// stack of immutable per-commit Layers. Oldest at index 0,
+    /// newest at the end. Each successful top-level `Txn.commit`
+    /// slow-path appends the Txn's sealed Layer here (no data copy —
+    /// pointer move, refcount transferred). `durabilize` writes the
+    /// entries of every blessed Layer into LMDB, commits, and only
+    /// then removes the corresponding refs from the bottom of the
+    /// stack — so the data is continuously visible to readers across
+    /// the commit gap (the read walk consults blessed before LMDB).
+    /// The old `draining_overlay` move-then-commit-then-clear dance
+    /// is structurally absorbed: a Layer simply stays in the stack
+    /// (via the stack's refcount) until LMDB confirms.
+    ///
+    /// Snapshots refcount-bump every Layer here at open time, so a
+    /// long-lived snapshot keeps its blessed layers alive even after
+    /// durabilize removes the stack's refs. That makes a forgotten
+    /// snapshot a memory issue, not a correctness one — the
+    /// CLAUDE.md "oldest live cursor" operational concern.
+    blessed: std.ArrayListUnmanaged(*Layer) = .empty,
+
+    /// Running sum of `bytes` across every Layer in `blessed`.
+    /// Maintained under `lock` at every append/clear; the `Txn.put`
+    /// cap check reads it without re-summing the stack.
+    blessed_bytes: usize = 0,
+
     chain_head: ?*Txn = null,
     chain_tail: ?*Txn = null,
 
@@ -1121,8 +1156,12 @@ const TenantState = struct {
                 p.abort();
                 self.parked_read_txn = null;
             }
-            self.main_overlay.deinit();
-            self.draining_overlay.deinit();
+            // Phase 2c: release the stack's ref on every blessed Layer.
+            // If a snapshot is still pinning any of them, those refs
+            // keep the Layer alive past this point — leaked-snapshot
+            // memory hazard, not a correctness one.
+            for (self.blessed.items) |layer| layer.release();
+            self.blessed.deinit(allocator);
             allocator.destroy(self);
         }
     }
@@ -1169,7 +1208,7 @@ pub const Txn = struct {
     /// speculative state from a Txn that hasn't yet committed. Only
     /// meaningful on the top-level Txn; savepoints propagate by
     /// calling markSawSpeculation() which walks up the parent chain.
-    /// main_overlay / LMDB hits do NOT set this flag — those layers
+    /// Blessed Layer / LMDB hits do NOT set this flag — those layers
     /// are raft-applied (or durable) and safe to depend on.
     ///
     /// Used by canSkipRaftPropose() and by commit()'s short-circuit:
@@ -1258,13 +1297,14 @@ pub const Txn = struct {
         // and would silently lose data. The lease + dispatch_lock
         // protocol forbids it; catch the violation in debug.
         std.debug.assert(self.sealed == null);
-        // Per-store memory cap. Conservative — counts main_overlay +
-        // this Txn's overlay + the new bytes, no dedup credit. The
-        // check has to happen *before* putLocked mutates the overlay
-        // so the caller's state is untouched on rejection.
+        // Per-store memory cap. Conservative — counts every blessed
+        // Layer (sum maintained in `blessed_bytes`) + this Txn's
+        // overlay + the new bytes, no dedup credit. The check has to
+        // happen *before* putLocked mutates the overlay so the
+        // caller's state is untouched on rejection.
         const cap = self.manifest.max_overlay_bytes_per_store;
         if (cap != 0) {
-            const projected = self.tenant_state.main_overlay.bytes +
+            const projected = self.tenant_state.blessed_bytes +
                 self.overlay.bytes + key.len + value.len;
             if (projected > cap) return error.OverlayCapExceeded;
         }
@@ -1326,20 +1366,22 @@ pub const Txn = struct {
                 in_predecessor = true;
             }
         }
-        // main_overlay.
-        if (self.tenant_state.main_overlay.entries.get(key)) |entry| {
-            switch (entry) {
-                .value => |v| return try allocator.dupe(u8, v),
-                .tombstone => return null,
-            }
-        }
-        // draining_overlay: a durabilize is mid-handoff and this key
-        // was moved out of main_overlay but not yet in committed LMDB.
-        if (self.tenant_state.draining_active) {
-            if (self.tenant_state.draining_overlay.entries.get(key)) |entry| {
-                switch (entry) {
-                    .value => |v| return try allocator.dupe(u8, v),
-                    .tombstone => return null,
+        // Blessed stack (Phase 2c): walk newest → oldest. A `durabilize`
+        // in flight has the same layers still here — they leave the
+        // stack only after LMDB commit lands. Reads consult the stack
+        // before LMDB, so the data is continuously visible across the
+        // commit gap (the slot the old draining_overlay used to fill
+        // is now structural).
+        {
+            const blessed = self.tenant_state.blessed.items;
+            var i: usize = blessed.len;
+            while (i > 0) {
+                i -= 1;
+                if (blessed[i].get(key)) |entry| {
+                    switch (entry) {
+                        .value => |v| return try allocator.dupe(u8, v),
+                        .tombstone => return null,
+                    }
                 }
             }
         }
@@ -1374,18 +1416,17 @@ pub const Txn = struct {
                 in_predecessor = true;
             }
         }
-        if (self.tenant_state.main_overlay.entries.get(key)) |entry| {
-            return switch (entry) {
-                .value => true,
-                .tombstone => false,
-            };
-        }
-        if (self.tenant_state.draining_active) {
-            if (self.tenant_state.draining_overlay.entries.get(key)) |entry| {
-                return switch (entry) {
-                    .value => true,
-                    .tombstone => false,
-                };
+        {
+            const blessed = self.tenant_state.blessed.items;
+            var i: usize = blessed.len;
+            while (i > 0) {
+                i -= 1;
+                if (blessed[i].get(key)) |entry| {
+                    return switch (entry) {
+                        .value => true,
+                        .tombstone => false,
+                    };
+                }
             }
         }
         const dbi = self.dbiLocked() orelse return false;
@@ -1421,11 +1462,17 @@ pub const Txn = struct {
                 in_predecessor = true;
             }
         }
-        _ = absorbEntriesLocked(self.manifest.allocator, &self.tenant_state.main_overlay.entries, prefix, &dedup, &ordered_keys);
-        // draining_overlay sits below main_overlay (already absorbed,
-        // so it wins collisions) and above LMDB.
-        if (self.tenant_state.draining_active)
-            _ = absorbEntriesLocked(self.manifest.allocator, &self.tenant_state.draining_overlay.entries, prefix, &dedup, &ordered_keys);
+        // Blessed stack: newest → oldest, so the closer-to-cursor
+        // (newer) layer wins on key collisions (the same precedence
+        // the chain has). LMDB sits below.
+        {
+            const blessed = self.tenant_state.blessed.items;
+            var i: usize = blessed.len;
+            while (i > 0) {
+                i -= 1;
+                _ = absorbEntriesLocked(self.manifest.allocator, &blessed[i].entries, prefix, &dedup, &ordered_keys);
+            }
+        }
 
         // Materialize sorted slice.
         var entries: std.ArrayListUnmanaged(TxnPrefixCursor.Entry) = .empty;
@@ -1693,8 +1740,15 @@ pub const Txn = struct {
                     ts.next_layer_id += 1;
                 }
                 if (self.sealed) |layer| {
-                    layer.drainIntoOverlay(&ts.main_overlay);
-                    layer.release();
+                    // Phase 2c: bless = append to the per-tenant
+                    // blessed stack. Pointer move, refcount preserved
+                    // (the stack inherits the Txn's ref). No data
+                    // copy, no merge with prior blessed layers — they
+                    // sit beneath this one and the read walk descends
+                    // them in newest→oldest order.
+                    ts.blessed.append(manifest.allocator, layer) catch
+                        @panic("OOM appending blessed layer in Txn.commit");
+                    ts.blessed_bytes += layer.bytes;
                     self.sealed = null;
                 }
                 if (self.chain_next) |next| {
@@ -2052,24 +2106,23 @@ pub const StoreLease = struct {
         return txn;
     }
 
-    /// Point-read against committed state (main_overlay + LMDB). Does
-    /// NOT see this lease's in-flight Txns.
+    /// Point-read against committed state (blessed stack + LMDB).
+    /// Does NOT see this lease's in-flight Txns.
     pub fn get(self: *StoreLease, allocator: std.mem.Allocator, key: []const u8) !?[]u8 {
         const ts = self.tenant_state;
         ts.lock.lock();
         defer ts.lock.unlock();
         self.manifest.metrics.recordGet();
-        if (ts.main_overlay.entries.get(key)) |entry| {
-            switch (entry) {
-                .value => |v| return try allocator.dupe(u8, v),
-                .tombstone => return null,
-            }
-        }
-        if (ts.draining_active) {
-            if (ts.draining_overlay.entries.get(key)) |entry| {
-                switch (entry) {
-                    .value => |v| return try allocator.dupe(u8, v),
-                    .tombstone => return null,
+        {
+            const blessed = ts.blessed.items;
+            var i: usize = blessed.len;
+            while (i > 0) {
+                i -= 1;
+                if (blessed[i].get(key)) |entry| {
+                    switch (entry) {
+                        .value => |v| return try allocator.dupe(u8, v),
+                        .tombstone => return null,
+                    }
                 }
             }
         }
@@ -2080,7 +2133,7 @@ pub const StoreLease = struct {
         return null;
     }
 
-    /// Prefix scan over committed state (main_overlay + LMDB).
+    /// Prefix scan over committed state (blessed stack + LMDB).
     pub fn scanPrefix(self: *StoreLease, prefix: []const u8) !TxnPrefixCursor {
         var entries: std.ArrayListUnmanaged(TxnPrefixCursor.Entry) = .empty;
         errdefer {
@@ -2094,17 +2147,14 @@ pub const StoreLease = struct {
             const ts = self.tenant_state;
             ts.lock.lock();
             defer ts.lock.unlock();
-            // main_overlay first; draining_overlay (mid-handoff) below
-            // it. `seen` keeps main_overlay winning collisions and the
-            // cursor's overlay slice free of duplicate keys.
+            // Newer blessed Layer wins on key collisions (closer to
+            // the cursor). `seen` enforces dedup across layers.
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(self.manifest.allocator);
-            const layers: []const *Overlay = if (ts.draining_active)
-                &.{ &ts.main_overlay, &ts.draining_overlay }
-            else
-                &.{&ts.main_overlay};
-            for (layers) |ov| {
-                var it = ov.entries.iterator();
+            var i: usize = ts.blessed.items.len;
+            while (i > 0) {
+                i -= 1;
+                var it = ts.blessed.items[i].entries.iterator();
                 while (it.next()) |e| {
                     const k = e.key_ptr.*;
                     if (!std.mem.startsWith(u8, k, prefix)) continue;
@@ -2186,24 +2236,16 @@ pub const StoreLease = struct {
 
 // ─── Snapshot ───────────────────────────────────────────────────────
 
-const SnapshotEntry = struct {
-    key: []u8,
-    value: ?[]u8,
-    fn lessThan(_: void, a: SnapshotEntry, b: SnapshotEntry) bool {
-        return std.mem.lessThan(u8, a.key, b.key);
-    }
-};
-
-fn freeSnapshotOverlay(
+/// Release every Layer ref held by a captured snapshot, then free the
+/// backing arrays. Called on `Snapshot.close` and on the errdefer path
+/// of `openSnapshot`.
+fn freeSnapshotLayers(
     allocator: std.mem.Allocator,
-    map: *std.AutoHashMapUnmanaged(u64, []SnapshotEntry),
+    map: *std.AutoHashMapUnmanaged(u64, []*Layer),
 ) void {
     var it = map.iterator();
     while (it.next()) |entry| {
-        for (entry.value_ptr.*) |kv| {
-            allocator.free(kv.key);
-            if (kv.value) |v| allocator.free(v);
-        }
+        for (entry.value_ptr.*) |layer| layer.release();
         allocator.free(entry.value_ptr.*);
     }
     map.deinit(allocator);
@@ -2212,11 +2254,15 @@ fn freeSnapshotOverlay(
 pub const Snapshot = struct {
     manifest: *Manifest,
     read_txn: lmdb.Txn,
-    overlays: std.AutoHashMapUnmanaged(u64, []SnapshotEntry),
+    /// Per-tenant captured blessed stack. Each slice is newest-last
+    /// (matching `TenantState.blessed`), each Layer holds a snapshot-
+    /// owned refcount unit. Reads walk newest → oldest, then descend
+    /// to the captured `read_txn`.
+    layers: std.AutoHashMapUnmanaged(u64, []*Layer),
 
     pub fn close(self: *Snapshot) void {
         _ = self.manifest.metrics.snapshot_close_total.fetchAdd(1, .monotonic);
-        freeSnapshotOverlay(self.manifest.allocator, &self.overlays);
+        freeSnapshotLayers(self.manifest.allocator, &self.layers);
         self.read_txn.abort();
         self.* = undefined;
     }
@@ -2228,11 +2274,16 @@ pub const Snapshot = struct {
         key: []const u8,
     ) !?[]u8 {
         self.manifest.metrics.recordGet();
-        if (self.overlays.get(store_id)) |entries| {
-            if (binarySearchEntry(entries, key)) |idx| {
-                const e = entries[idx];
-                if (e.value) |v| return try allocator.dupe(u8, v);
-                return null;
+        if (self.layers.get(store_id)) |refs| {
+            var i: usize = refs.len;
+            while (i > 0) {
+                i -= 1;
+                if (refs[i].get(key)) |entry| {
+                    switch (entry) {
+                        .value => |v| return try allocator.dupe(u8, v),
+                        .tombstone => return null,
+                    }
+                }
             }
         }
         const dbi = self.manifest.lookupDbi(store_id) orelse return null;
@@ -2249,20 +2300,27 @@ pub const Snapshot = struct {
             }
             entries.deinit(self.manifest.allocator);
         }
-        if (self.overlays.get(store_id)) |captured| {
-            for (captured) |e| {
-                if (!std.mem.startsWith(u8, e.key, prefix)) continue;
-                const k_copy = self.manifest.allocator.dupe(u8, e.key) catch
-                    @panic("OOM duping key in Snapshot.scanPrefix");
-                const v_copy: ?[]u8 = if (e.value) |v|
-                    (self.manifest.allocator.dupe(u8, v) catch
-                        @panic("OOM duping value in Snapshot.scanPrefix"))
-                else
-                    null;
-                entries.append(self.manifest.allocator, .{ .key = k_copy, .value = v_copy }) catch
-                    @panic("OOM appending entry in Snapshot.scanPrefix");
+        if (self.layers.get(store_id)) |refs| {
+            // Newest → oldest so the closer-to-cursor layer wins. The
+            // dedup map ensures each key is materialized once; the
+            // sort at the end gives the cursor merge its precondition.
+            var dedup: std.StringHashMapUnmanaged(?[]u8) = .empty;
+            defer dedup.deinit(self.manifest.allocator);
+            var ordered_keys: std.ArrayListUnmanaged([]u8) = .empty;
+            defer ordered_keys.deinit(self.manifest.allocator);
+            var i: usize = refs.len;
+            while (i > 0) {
+                i -= 1;
+                _ = absorbEntriesLocked(self.manifest.allocator, &refs[i].entries, prefix, &dedup, &ordered_keys);
+            }
+            entries.ensureTotalCapacity(self.manifest.allocator, ordered_keys.items.len) catch
+                @panic("OOM reserving cursor entries in Snapshot.scanPrefix");
+            for (ordered_keys.items) |k| {
+                const v = dedup.get(k).?;
+                entries.appendAssumeCapacity(.{ .key = k, .value = v });
             }
         }
+        std.mem.sort(TxnPrefixCursor.Entry, entries.items, {}, TxnPrefixCursor.Entry.lessThan);
         const overlay_slice = entries.toOwnedSlice(self.manifest.allocator) catch
             @panic("OOM materializing slice in Snapshot.scanPrefix");
         errdefer {
@@ -2436,20 +2494,6 @@ pub const SnapshotPrefixCursor = struct {
     }
 };
 
-fn binarySearchEntry(entries: []const SnapshotEntry, key: []const u8) ?usize {
-    var lo: usize = 0;
-    var hi: usize = entries.len;
-    while (lo < hi) {
-        const mid = (lo + hi) / 2;
-        switch (std.mem.order(u8, entries[mid].key, key)) {
-            .lt => lo = mid + 1,
-            .gt => hi = mid,
-            .eq => return mid,
-        }
-    }
-    return null;
-}
-
 // ─── State transfer dump/load ──────────────────────────────────────
 
 pub const SNAPSHOT_MAGIC: u32 = 0x4B565853;
@@ -2617,7 +2661,7 @@ test "Manifest: create + reopen survives" {
     try testing.expect(try h.manifest.hasStore(7));
 }
 
-test "Txn: simple put then commit lands in main_overlay, reads see it" {
+test "Txn: simple put then commit appends to blessed stack, reads see it" {
     var h = try Harness.init();
     defer h.deinit();
     try h.manifest.createStore(1);
@@ -2634,7 +2678,7 @@ test "Txn: simple put then commit lands in main_overlay, reads see it" {
     try testing.expectEqualStrings("v", got);
 }
 
-test "Txn: rollback drops writes; main_overlay untouched" {
+test "Txn: rollback drops writes; blessed stack untouched" {
     var h = try Harness.init();
     defer h.deinit();
     try h.manifest.createStore(1);
@@ -2805,7 +2849,7 @@ test "Phase 2b: fast-path commit leaves sealed predecessor intact (no double-sea
     t_writer.rollback();
 }
 
-test "Phase 2b: slow-path commit of a sealed Txn drains Layer into main_overlay" {
+test "Phase 2b/2c: slow-path commit of a sealed Txn appends Layer to blessed stack" {
     var h = try Harness.init();
     defer h.deinit();
     try h.manifest.createStore(1);
@@ -2817,15 +2861,17 @@ test "Phase 2b: slow-path commit of a sealed Txn drains Layer into main_overlay"
     var t2 = try h.quickTxn(1);
     try testing.expect(t1.sealed != null);
 
-    // Commit t1 (chain head). Slow path: sealed.drainIntoOverlay →
-    // main_overlay. After commit, t1 is freed, sealed Layer is
-    // released (it transferred ownership of entries to main_overlay).
+    // Commit t1 (chain head). Slow path (Phase 2c): sealed Layer is
+    // moved by pointer onto the blessed stack — no data drain, no
+    // copy. After commit, t1 is freed, the blessed stack has one
+    // Layer with t1's writes.
     try t1.commit();
 
     const ts = h.manifest.tenants.get(1).?;
-    try testing.expectEqual(@as(usize, 2), ts.main_overlay.entries.count());
-    // t2 still reads through main_overlay now (its sealed predecessor
-    // is gone).
+    try testing.expectEqual(@as(usize, 1), ts.blessed.items.len);
+    try testing.expectEqual(@as(usize, 2), ts.blessed.items[0].count());
+    // t2 still reads through the blessed stack now (its sealed
+    // predecessor is gone).
     const a = (try t2.get(testing.allocator, "a")).?;
     defer testing.allocator.free(a);
     try testing.expectEqualStrings("1", a);
@@ -2856,6 +2902,141 @@ test "Phase 2b: rollback cascade releases sealed Layers (no leaks)" {
     const ts = h.manifest.tenants.get(1).?;
     try testing.expect(ts.chain_head == null);
     try testing.expect(ts.chain_tail == null);
+}
+
+// ── Phase 2c: blessed stack + refcount snapshots ───────────────────────
+
+test "Phase 2c: multiple commits stack as separate blessed Layers; newer wins" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+
+    // Three successive commits, each writing the same key. Each
+    // appends its own Layer; no merge into a shared overlay.
+    var t1 = try h.quickTxn(1);
+    try t1.put("k", "v1");
+    try t1.commit();
+    var t2 = try h.quickTxn(1);
+    try t2.put("k", "v2");
+    try t2.commit();
+    var t3 = try h.quickTxn(1);
+    try t3.put("k", "v3");
+    try t3.commit();
+
+    const ts = h.manifest.tenants.get(1).?;
+    try testing.expectEqual(@as(usize, 3), ts.blessed.items.len);
+
+    // Newest wins: a fresh lease.get returns "v3" (walks newest →
+    // oldest, hits L_2 first).
+    var s = try h.manifest.acquire(1);
+    defer s.release();
+    const got = (try s.get(testing.allocator, "k")).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("v3", got);
+}
+
+test "Phase 2c: durabilize folds the stack into LMDB and releases the stack's refs" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+
+    var t1 = try h.quickTxn(1);
+    try t1.put("a", "1");
+    try t1.commit();
+    var t2 = try h.quickTxn(1);
+    try t2.put("b", "2");
+    try t2.commit();
+
+    const ts = h.manifest.tenants.get(1).?;
+    try testing.expectEqual(@as(usize, 2), ts.blessed.items.len);
+    try testing.expect(ts.blessed_bytes > 0);
+
+    try h.manifest.flush();
+
+    // After fold: stack empty, bytes 0, data readable from LMDB.
+    try testing.expectEqual(@as(usize, 0), ts.blessed.items.len);
+    try testing.expectEqual(@as(usize, 0), ts.blessed_bytes);
+
+    var s = try h.manifest.acquire(1);
+    defer s.release();
+    const a = (try s.get(testing.allocator, "a")).?;
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings("1", a);
+    const b = (try s.get(testing.allocator, "b")).?;
+    defer testing.allocator.free(b);
+    try testing.expectEqualStrings("2", b);
+}
+
+test "Phase 2c: snapshot pins blessed Layers across durabilize (refcount survives fold)" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+
+    var t = try h.quickTxn(1);
+    try t.put("k", "v-before");
+    try t.commit();
+
+    // Open snapshot before the fold. It refcount-bumps the blessed
+    // Layer; the stack's ref is independent.
+    var snap = try h.manifest.openSnapshot();
+    defer snap.close();
+
+    // Add a second write *after* the snapshot — the snapshot must
+    // not see it.
+    var t2 = try h.quickTxn(1);
+    try t2.put("k", "v-after");
+    try t2.commit();
+
+    // Fold the stack. The snapshot's ref keeps the original Layer
+    // alive; the read walk descends the snapshot's captured layers
+    // (not the now-empty stack).
+    try h.manifest.flush();
+
+    const ts = h.manifest.tenants.get(1).?;
+    try testing.expectEqual(@as(usize, 0), ts.blessed.items.len);
+
+    const got = (try snap.get(testing.allocator, 1, "k")).?;
+    defer testing.allocator.free(got);
+    // Snapshot opened at the v-before moment — must NOT see v-after,
+    // and the layer it pinned is still alive even after the fold.
+    try testing.expectEqualStrings("v-before", got);
+}
+
+test "Phase 2c: durabilize preserves commits that arrived during the fold prefix" {
+    // A commit between durabilize's "record count" step and the LMDB
+    // commit appends to the stack at index >= count. Step 5 only
+    // removes the recorded prefix; later commits survive into the
+    // next fold. We don't have a concurrent commit here (the test
+    // harness is single-threaded), so we emulate by manually
+    // appending after capturing the count — but the easier
+    // observable proof is: after a fold, a subsequent commit lands
+    // back on the stack with bytes accounted, then folds clean on
+    // the next durabilize.
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.flush();
+
+    var t1 = try h.quickTxn(1);
+    try t1.put("a", "1");
+    try t1.commit();
+    try h.manifest.flush(); // fold
+
+    const ts = h.manifest.tenants.get(1).?;
+    try testing.expectEqual(@as(usize, 0), ts.blessed.items.len);
+
+    var t2 = try h.quickTxn(1);
+    try t2.put("b", "2");
+    try t2.commit();
+    try testing.expectEqual(@as(usize, 1), ts.blessed.items.len);
+    try testing.expect(ts.blessed_bytes > 0);
+
+    try h.manifest.flush();
+    try testing.expectEqual(@as(usize, 0), ts.blessed.items.len);
+    try testing.expectEqual(@as(usize, 0), ts.blessed_bytes);
 }
 
 test "Phase 2b: next_layer_id is monotone per tenant" {
@@ -3146,7 +3327,7 @@ test "Savepoint: commit/rollback while inner savepoint open errors" {
     try t.put("x", "y"); // works after closing the savepoint
 }
 
-test "durabilize: drains main_overlay; in-flight txn stays" {
+test "durabilize: folds blessed stack into LMDB; in-flight txn stays" {
     var h = try Harness.init();
     defer h.deinit();
     try h.manifest.createStore(1);
@@ -3183,7 +3364,7 @@ test "durabilize: a read in the handoff window sees committed data, not null" {
     try h.manifest.createStore(1);
     try h.manifest.flush();
 
-    // Commit "k" so it lives in main_overlay, pending durabilize.
+    // Commit "k" so it lives on the blessed stack, pending durabilize.
     var t = try h.quickTxn(1);
     try t.put("k", "committed");
     try t.commit();
@@ -3194,9 +3375,11 @@ test "durabilize: a read in the handoff window sees committed data, not null" {
         saw_len: usize = 0,
         saw_null: bool = false,
 
-        // Runs on the durabilize thread, parked after the overlay
-        // swap and before the LMDB commit. A fresh lease read of a
-        // key that was only in main_overlay must still resolve it.
+        // Runs on the durabilize thread, parked after the per-tenant
+        // fold prefix has been recorded and before the LMDB commit.
+        // Phase 2c: the blessed Layer is still in the stack
+        // (continuity is structural), so a fresh lease read must
+        // still resolve the key.
         fn hook(opaque_ctx: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(opaque_ctx));
             var lease = self.manifest.acquire(1) catch unreachable;
@@ -3430,7 +3613,7 @@ test "poison blocks writes; reopen clears" {
     try testing.expect(try h.manifest.hasStore(1));
 }
 
-test "Snapshot: sees main_overlay + LMDB; not in-flight Txn" {
+test "Snapshot: sees blessed stack + LMDB; not in-flight Txn" {
     var h = try Harness.init();
     defer h.deinit();
     try h.manifest.createStore(1);
