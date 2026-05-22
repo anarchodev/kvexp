@@ -1364,6 +1364,102 @@ pub const Manifest = struct {
         };
     }
 
+    /// Open `n` Snapshots that all observe the *identical* committed
+    /// moment. One coherent capture of every tenant's blessed stack
+    /// under a single `durabilize_lock` acquisition, plus `n`
+    /// independent LMDB read txns. Each returned Snapshot is fully
+    /// self-contained (its own `read_txn`, its own retained Layer
+    /// refs) and may be `close`d in any order.
+    ///
+    /// This is the multi-reader primitive for a parallel OCC drain:
+    /// W worker threads each need their own Snapshot — one LMDB read
+    /// txn is not safe to share across threads — but they must all
+    /// see the same pre-bag state. Calling `openSnapshot` W times
+    /// would take `durabilize_lock` W times and, worse, let a commit
+    /// landing between calls leave the W snapshots disagreeing.
+    /// Here `ts.blessed.items` is read exactly once per tenant and
+    /// fanned out, so all `n` agree by construction.
+    ///
+    /// `allocator` owns only the returned `[]Snapshot` container;
+    /// each Snapshot's internal layer arrays are manifest-owned and
+    /// released by `Snapshot.close`. Caller contract: `close` every
+    /// Snapshot, then free the slice.
+    pub fn openSnapshotGroup(
+        self: *Manifest,
+        allocator: std.mem.Allocator,
+        n: usize,
+    ) ![]Snapshot {
+        const out = try allocator.alloc(Snapshot, n);
+        errdefer allocator.free(out);
+        // Minimal init so every error path below sees a coherent
+        // struct (empty layers need no free; read_txn is only
+        // touched for indices that successfully began).
+        for (out) |*s| s.* = .{
+            .manifest = self,
+            .read_txn = undefined,
+            .layers = .empty,
+            .capture = null,
+        };
+        if (n == 0) return out;
+
+        // Serialize against durabilize for a coherent moment — same
+        // as openSnapshot.
+        self.durabilize_lock.lock();
+        defer self.durabilize_lock.unlock();
+        const start = std.time.Instant.now() catch null;
+
+        // One read txn per Snapshot. On a mid-loop failure, abort
+        // the ones already begun; the layers maps are still empty at
+        // this point so there is nothing else to unwind.
+        var begun: usize = 0;
+        errdefer for (out[0..begun]) |*s| s.read_txn.abort();
+        for (out) |*s| {
+            s.read_txn = try lmdb.Txn.beginRead(&self.env);
+            begun += 1;
+        }
+
+        // Capture every tenant's blessed stack ONCE and fan the refs
+        // out to all n Snapshots. Reading `ts.blessed.items` a single
+        // time per tenant is what makes the n snapshots agree. OOM
+        // here is a panic (matches openSnapshot — capture is not a
+        // recoverable path), so no partial-layers errdefer is needed.
+        const TenantPair = struct { id: u64, ts: *TenantState };
+        var pairs: std.ArrayListUnmanaged(TenantPair) = .empty;
+        defer pairs.deinit(self.allocator);
+        {
+            self.tenants_lock.lock();
+            defer self.tenants_lock.unlock();
+            var it = self.tenants.iterator();
+            while (it.next()) |entry| {
+                pairs.append(self.allocator, .{
+                    .id = entry.key_ptr.*,
+                    .ts = entry.value_ptr.*,
+                }) catch @panic("OOM building tenant pairs in openSnapshotGroup");
+            }
+        }
+        for (pairs.items) |p| {
+            p.ts.lock.lock();
+            defer p.ts.lock.unlock();
+            const blessed = p.ts.blessed.items;
+            if (blessed.len == 0) continue;
+            for (out) |*s| {
+                const refs = self.allocator.alloc(*Layer, blessed.len) catch
+                    @panic("OOM allocating snapshot layer refs");
+                for (blessed, 0..) |layer, i| refs[i] = layer.retain();
+                s.layers.put(self.allocator, p.id, refs) catch
+                    @panic("OOM storing snapshot layer refs");
+            }
+        }
+
+        if (start) |st| {
+            if (std.time.Instant.now()) |now| {
+                self.metrics.snapshot_open_duration.observe(now.since(st));
+            } else |_| {}
+        }
+        _ = self.metrics.snapshot_open_total.fetchAdd(@intCast(n), .monotonic);
+        return out;
+    }
+
 };
 
 // ─── TenantState ────────────────────────────────────────────────────
@@ -4793,6 +4889,93 @@ test "dumpSnapshot / loadSnapshot round-trip" {
     const ga = (try s.get(testing.allocator, "a")).?;
     defer testing.allocator.free(ga);
     try testing.expectEqualStrings("1", ga);
+}
+
+test "openSnapshotGroup: every snapshot sees the identical coherent moment" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    try h.manifest.createStore(2);
+    {
+        var t = try h.quickTxn(1);
+        try t.put("k", "v1");
+        try t.commit();
+    }
+    {
+        var t = try h.quickTxn(2);
+        try t.put("k", "v2");
+        try t.commit();
+    }
+
+    const group = try h.manifest.openSnapshotGroup(testing.allocator, 4);
+    defer testing.allocator.free(group);
+    defer {
+        for (group) |*s| s.close();
+    }
+
+    // All 4 snapshots observe the same committed state, both tenants.
+    for (group) |*s| {
+        const a = (try s.get(testing.allocator, 1, "k")).?;
+        defer testing.allocator.free(a);
+        try testing.expectEqualStrings("v1", a);
+        const b = (try s.get(testing.allocator, 2, "k")).?;
+        defer testing.allocator.free(b);
+        try testing.expectEqualStrings("v2", b);
+    }
+}
+
+test "openSnapshotGroup: frozen at open; snapshots close independently in any order" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    {
+        var t = try h.quickTxn(1);
+        try t.put("k", "before");
+        try t.commit();
+    }
+
+    const group = try h.manifest.openSnapshotGroup(testing.allocator, 3);
+    defer testing.allocator.free(group);
+
+    // A commit AFTER the group opened must not leak into it.
+    {
+        var t = try h.quickTxn(1);
+        try t.put("k", "after");
+        try t.commit();
+    }
+
+    // Close in a deliberately non-sequential order; each snapshot
+    // stays readable until its own close (independent read txn +
+    // independent Layer refs — closing one must not disturb a peer).
+    const order = [_]usize{ 1, 0, 2 };
+    for (order) |idx| {
+        const v = (try group[idx].get(testing.allocator, 1, "k")).?;
+        defer testing.allocator.free(v);
+        try testing.expectEqualStrings("before", v); // frozen at open
+        group[idx].close();
+    }
+}
+
+test "openSnapshotGroup: n=0 yields an empty slice; n=1 reads like openSnapshot" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.manifest.createStore(1);
+    {
+        var t = try h.quickTxn(1);
+        try t.put("k", "v");
+        try t.commit();
+    }
+
+    const empty = try h.manifest.openSnapshotGroup(testing.allocator, 0);
+    defer testing.allocator.free(empty);
+    try testing.expectEqual(@as(usize, 0), empty.len);
+
+    const one = try h.manifest.openSnapshotGroup(testing.allocator, 1);
+    defer testing.allocator.free(one);
+    defer one[0].close();
+    const v = (try one[0].get(testing.allocator, 1, "k")).?;
+    defer testing.allocator.free(v);
+    try testing.expectEqualStrings("v", v);
 }
 
 test "dropStore: while txns open, drops everything cleanly" {
