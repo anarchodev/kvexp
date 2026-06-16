@@ -3053,6 +3053,18 @@ pub const LoadBundleOptions = struct {
     /// the bundle was dumped from. With the default (false) the bundle
     /// overwrites unconditionally, matching the previous behaviour.
     skip_existing: bool = false,
+
+    /// When true, every pair already in the destination store is DELETED
+    /// before the bundle's pairs are written, so the store ends EXACTLY
+    /// equal to the bundle — a key present in the destination but absent
+    /// from the bundle (e.g. deleted on the source after this destination
+    /// last saw it) is removed, not left behind. The clear + load happen
+    /// in one Txn, so it is atomic (rollback on any error leaves the store
+    /// untouched). This is a true REPLACE, for re-seating a stale store
+    /// from an authoritative snapshot (raft conf-change promote-back). It
+    /// is mutually exclusive with `skip_existing` (clear wins — there is
+    /// nothing live to preserve once the store is emptied).
+    clear_existing: bool = false,
 };
 
 /// Load a migration bundle into `manifest` under the store id the
@@ -3083,6 +3095,27 @@ pub fn loadTenantBundle(manifest: *Manifest, reader: anytype, options: LoadBundl
     defer lease.release();
     var txn = try lease.beginTxn();
     errdefer txn.rollback();
+
+    // REPLACE mode: empty the store inside this same Txn before loading, so
+    // the result equals the bundle exactly (a destination key absent from the
+    // bundle is removed). Collect the existing keys first (the cursor owns its
+    // key memory, freed on `deinit`), then delete — never delete while
+    // iterating the live cursor.
+    if (options.clear_existing) {
+        var existing: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (existing.items) |k| manifest.allocator.free(k);
+            existing.deinit(manifest.allocator);
+        }
+        var cur = try txn.scanPrefix(""); // empty prefix → every key in the store
+        {
+            defer cur.deinit();
+            while (try cur.next()) {
+                try existing.append(manifest.allocator, try manifest.allocator.dupe(u8, cur.key()));
+            }
+        }
+        for (existing.items) |k| _ = try txn.delete(k);
+    }
 
     var i: u64 = 0;
     while (i < n_pairs) : (i += 1) {
@@ -4506,6 +4539,55 @@ test "loadTenantBundle: skip_existing preserves live destination writes" {
     const only_dst = (try s.get(testing.allocator, "only_dst")).?;
     defer testing.allocator.free(only_dst);
     try testing.expectEqualStrings("keep", only_dst);
+}
+
+test "loadTenantBundle: clear_existing makes the store exactly equal the bundle" {
+    var src = try Harness.init();
+    defer src.deinit();
+    try src.manifest.createStore(42);
+    {
+        var t = try src.quickTxn(42);
+        try t.put("shared", "from_bundle");
+        try t.put("only_bundle", "v");
+        try t.commit();
+    }
+
+    var snap = try src.manifest.openSnapshot();
+    defer snap.close();
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    var writer_state = buf.writer(testing.allocator);
+    try dumpTenantBundle(&snap, 42, &writer_state);
+
+    // A STALE destination: it holds an old value for "shared", a key
+    // "phantom" the source has since deleted (absent from the bundle), and
+    // shares nothing else. After a clear_existing load it must equal the
+    // bundle exactly — "phantom" gone, "shared" overwritten.
+    var dst = try Harness.init();
+    defer dst.deinit();
+    try dst.manifest.createStore(42);
+    {
+        var t = try dst.quickTxn(42);
+        try t.put("shared", "stale_value");
+        try t.put("phantom", "should_be_dropped");
+        try t.commit();
+    }
+
+    var reader_state = std.io.fixedBufferStream(buf.items);
+    _ = try loadTenantBundle(dst.manifest, reader_state.reader(), .{ .clear_existing = true });
+
+    var s = try dst.manifest.acquire(42);
+    defer s.release();
+    // The bundle's value wins (overwrite).
+    const shared = (try s.get(testing.allocator, "shared")).?;
+    defer testing.allocator.free(shared);
+    try testing.expectEqualStrings("from_bundle", shared);
+    // Bundle-only key landed.
+    const only_bundle = (try s.get(testing.allocator, "only_bundle")).?;
+    defer testing.allocator.free(only_bundle);
+    try testing.expectEqualStrings("v", only_bundle);
+    // ⭐ The phantom (deleted-on-source) key is GONE — no divergence.
+    try testing.expect((try s.get(testing.allocator, "phantom")) == null);
 }
 
 test "loadTenantBundle: skip_existing treats a tombstoned key as absent" {
