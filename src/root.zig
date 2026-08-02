@@ -19,6 +19,7 @@ pub const SnapshotPrefixCursor = manifest.SnapshotPrefixCursor;
 pub const InitOptions = manifest.InitOptions;
 pub const Metrics = manifest.Metrics;
 pub const MetricsSnapshot = manifest.MetricsSnapshot;
+pub const StoreUsage = manifest.StoreUsage;
 pub const Histogram = manifest.Histogram;
 pub const HistogramSnapshot = manifest.HistogramSnapshot;
 pub const dumpSnapshot = manifest.dumpSnapshot;

@@ -465,6 +465,16 @@ pub const Metrics = struct {
     }
 };
 
+/// One store's size split by residence — see `Manifest.storeUsage`.
+pub const StoreUsage = struct {
+    /// LMDB B-tree footprint of the store's DBI on disk.
+    durable_bytes: u64 = 0,
+    /// Live key count in the DBI (tombstoned keys are absent).
+    durable_entries: u64 = 0,
+    /// Committed key/value bytes still in memory awaiting durabilize.
+    overlay_bytes: u64 = 0,
+};
+
 /// A point-in-time copy of `Metrics`. Plain values, safe to print, log,
 /// or ship to a metrics backend.
 pub const MetricsSnapshot = struct {
@@ -765,6 +775,49 @@ pub const Manifest = struct {
         defer self.dbis_lock.unlock();
         if (self.pending_drops.contains(id)) return null;
         return self.dbis.get(id);
+    }
+
+    /// Point-in-time size of one store, split by residence.
+    ///
+    /// `durable_bytes` is the LMDB B-tree footprint of the store's DBI —
+    /// `(branch + leaf + overflow pages) × page_size` via `mdb_stat`, an
+    /// O(1) read of the DBI root record. `overlay_bytes` is the committed
+    /// key/value bytes still in memory awaiting the next `durabilize`
+    /// (main_overlay, plus the draining slot if a durabilize is mid-
+    /// handoff). The sum over-counts a key resident in both places —
+    /// a caller using it as a quota figure gets a conservative (never
+    /// under-reporting) answer. Bytes inside still-open Txns are NOT
+    /// counted: they are speculative until the host commits them.
+    /// A store with no durabilized DBI yet (or none at all) reports
+    /// zero durable bytes rather than erroring.
+    pub fn storeUsage(self: *Manifest, store_id: u64) !StoreUsage {
+        try self.checkAlive();
+        var usage: StoreUsage = .{};
+        if (self.lookupDbi(store_id)) |dbi| {
+            var txn = try lmdb.Txn.beginRead(&self.env);
+            defer txn.abort();
+            const st = try txn.stat(dbi);
+            usage.durable_bytes =
+                (st.branch_pages + st.leaf_pages + st.overflow_pages) * st.page_size;
+            usage.durable_entries = st.entries;
+        }
+        const ts_opt: ?*TenantState = blk: {
+            self.tenants_lock.lock();
+            defer self.tenants_lock.unlock();
+            const ts = self.tenants.get(store_id) orelse break :blk null;
+            ts.retain();
+            break :blk ts;
+        };
+        if (ts_opt) |ts| {
+            {
+                ts.lock.lock();
+                defer ts.lock.unlock();
+                usage.overlay_bytes = ts.main_overlay.bytes;
+                if (ts.draining_active) usage.overlay_bytes += ts.draining_overlay.bytes;
+            }
+            ts.releaseRef(self.allocator);
+        }
+        return usage;
     }
 
     // ── tenant state ────────────────────────────────────────────────
@@ -5539,6 +5592,77 @@ test "OverlayCap: cap counts main_overlay + this txn's overlay together" {
 
     // A much smaller put fits: 4B key + 1B value = 5B. 416 + 5 = 421 ≤ 512.
     try t.put("xx99", "z");
+}
+
+test "storeUsage: overlay vs durable residence, and per-store isolation" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = try tmp.dir.realpath(".", &dir_buf);
+    const tmp_path = try std.fmt.allocPrint(testing.allocator, "{s}/usage.mdb", .{dir_path});
+    defer testing.allocator.free(tmp_path);
+    const path = try testing.allocator.dupeZ(u8, tmp_path);
+    defer testing.allocator.free(path);
+
+    var mf: Manifest = undefined;
+    try mf.init(testing.allocator, path, .{
+        .max_map_size = 4 * 1024 * 1024,
+        .max_stores = 16,
+    });
+    defer mf.deinit();
+    try mf.createStore(1);
+    try mf.createStore(2);
+    try mf.flush();
+
+    // A store that exists but was never written: all-zero usage.
+    {
+        const u = try mf.storeUsage(2);
+        try testing.expectEqual(@as(u64, 0), u.durable_bytes);
+        try testing.expectEqual(@as(u64, 0), u.durable_entries);
+        try testing.expectEqual(@as(u64, 0), u.overlay_bytes);
+    }
+    // A store id that was never created: zero, not an error.
+    {
+        const u = try mf.storeUsage(99);
+        try testing.expectEqual(@as(u64, 0), u.durable_bytes);
+    }
+
+    // Committed-but-not-durabilized writes show up as overlay bytes only.
+    const value = [_]u8{0xCD} ** 100;
+    {
+        var lease = try mf.acquire(1);
+        defer lease.release();
+        var i: u32 = 0;
+        while (i < 8) : (i += 1) {
+            var t = try lease.beginTxn();
+            var key_buf: [4]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "{x:0>4}", .{i});
+            try t.put(key, &value);
+            try t.commit();
+        }
+    }
+    {
+        const u = try mf.storeUsage(1);
+        try testing.expectEqual(@as(u64, 8 * (4 + 100)), u.overlay_bytes);
+        try testing.expectEqual(@as(u64, 0), u.durable_bytes);
+    }
+
+    // Durabilize drains the overlay into LMDB: durable pages appear,
+    // overlay drops to zero, entries count the live keys.
+    try mf.flush();
+    {
+        const u = try mf.storeUsage(1);
+        try testing.expectEqual(@as(u64, 0), u.overlay_bytes);
+        try testing.expectEqual(@as(u64, 8), u.durable_entries);
+        // Footprint is page-granular — 8 small entries land on ≥1 leaf page.
+        try testing.expect(u.durable_bytes > 0);
+    }
+    // The sibling store is untouched by store 1's writes.
+    {
+        const u = try mf.storeUsage(2);
+        try testing.expectEqual(@as(u64, 0), u.durable_bytes);
+        try testing.expectEqual(@as(u64, 0), u.overlay_bytes);
+    }
 }
 // Multi-threaded property test: N workers race on M pre-created tenants
 // while a checkpointer thread periodically durabilizes. Each commit (and

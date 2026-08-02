@@ -239,6 +239,32 @@ pub const Txn = struct {
         try check(c.mdb_cursor_open(self.ptr, dbi.handle, &cur));
         return .{ .ptr = cur };
     }
+
+    /// B-tree statistics for one DBI (`mdb_stat`). O(1): LMDB keeps the
+    /// figures on the DBI's root record; nothing is scanned. Durable size
+    /// on disk is `(branch_pages + leaf_pages + overflow_pages) * page_size`.
+    pub fn stat(self: *Txn, dbi: Dbi) Error!Stat {
+        var st: c.MDB_stat = undefined;
+        try check(c.mdb_stat(self.ptr, dbi.handle, &st));
+        return .{
+            .page_size = st.ms_psize,
+            .depth = st.ms_depth,
+            .branch_pages = st.ms_branch_pages,
+            .leaf_pages = st.ms_leaf_pages,
+            .overflow_pages = st.ms_overflow_pages,
+            .entries = st.ms_entries,
+        };
+    }
+};
+
+/// `MDB_stat` in Zig-friendly widths.
+pub const Stat = struct {
+    page_size: u32,
+    depth: u32,
+    branch_pages: u64,
+    leaf_pages: u64,
+    overflow_pages: u64,
+    entries: u64,
 };
 
 pub const Dbi = struct {
